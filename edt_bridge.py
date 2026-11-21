@@ -792,6 +792,8 @@ def reshape_sales(db, cfg):
     have = db.execute("SELECT value FROM meta WHERE key='sale_shape'").fetchone()
     if have and have[0] == SALE_SHAPE:
         return
+    if not db.in_transaction:  # hold the write lock first, so no sale changes between the read and the write
+        db.execute("BEGIN IMMEDIATE")
     n = 0
     for r in db.execute("SELECT sale_key, payload FROM sales").fetchall():
         sale = json.loads(r["payload"])
@@ -807,7 +809,7 @@ def reshape_sales(db, cfg):
                 d = dict(d, ItemSalePrice=0, ItemSaleTax=0)  # an amount that is not a number
                 full = sale_item(line["item_key"], row["sku"], d)
                 full["tax"] = None
-            if (d.get("ItemSaleKey") or None) != r["sale_key"]:
+            if str(d.get("ItemSaleKey") or "") != str(r["sale_key"]):
                 full["tax"] = None  # the piece has since moved to another sale: that tax is not this sale's
             full["discount"] = discount_of(full["retail_price"], line.get("price"))
             for field, value in full.items():
