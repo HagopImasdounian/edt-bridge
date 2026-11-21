@@ -511,6 +511,38 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(db.execute("SELECT json_extract(payload, '$.total') FROM sales").fetchone()[0], 900.0)
         db.close()
 
+    def test_filling_in_old_sales_never_drops_a_line_or_changes_a_total(self):
+        env = self.env()
+        env.ingest()
+        db = env.db()
+        old = json.loads(db.execute("SELECT payload FROM sales WHERE sale_key='001-S5000'").fetchone()[0])
+        for i in old["items"]:
+            for field in ("tax", "retail_price", "discount", "image", "style"):
+                i.pop(field)
+        db.execute("UPDATE sales SET payload=?, digest='old' WHERE sale_key='001-S5000'", (json.dumps(old),))
+        # since the sale was stored, one of its two pieces moved to another sale at another price
+        db.execute("UPDATE items SET sale_key='001-S9999', data=json_set(data, '$.ItemSaleKey', '001-S9999', "
+                   "'$.ItemSalePrice', 1, '$.ItemSaleTax', 0.13) WHERE item_key='001-I010'")
+        db.execute("DELETE FROM meta WHERE key='sale_shape'")
+        db.commit()
+        eb.reshape_sales(db, env.cfg)
+        sale = json.loads(db.execute("SELECT payload FROM sales WHERE sale_key='001-S5000'").fetchone()[0])
+        lines = {i["item_key"]: i for i in sale["items"]}
+        self.assertEqual(sorted(lines), ["001-I010", "001-I011"])
+        self.assertEqual((sale["total"], sale["tax"]), (1500.0, 195.0))
+        moved, stayed = lines["001-I010"], lines["001-I011"]
+        self.assertEqual((moved["price"], moved["tax"], moved["retail_price"], moved["discount"]),
+                         (1000.0, None, 1200.0, 200.0))
+        self.assertEqual((stayed["price"], stayed["tax"], stayed["discount"]), (500.0, 65.0, 100.0))
+        db.close()
+
+    def test_amounts_too_large_or_not_finite_never_reach_stored_json(self):
+        self.assertIsNone(eb.to_number(10 ** 400))
+        self.assertIsNone(eb.discount_of(1e308, -1e308))
+        self.assertIsNone(eb.discount_of(None, 5))
+        with self.assertRaises(ValueError):
+            eb.sale_amount(10 ** 400)
+
     def test_sku_common_looks_at_every_field_of_every_piece(self):
         v = lambda name: [{"Key": "V", "PairValue": {"VendorName": name}}]
         common, differs = eb.sku_common([
@@ -537,13 +569,13 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(sale["items"][0]["discount"], 200.0)
         self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], queued)
         self.assertEqual(db.execute("SELECT value FROM meta WHERE key='sale_shape'").fetchone()[0], eb.SALE_SHAPE)
-        # a stored sale whose amount is not a number is left alone, and does not stop the rebuild
+        # a piece whose amount is not a number does not stop the pass or change what the sale says
         db.execute("UPDATE items SET data=json_set(data, '$.ItemSalePrice', 'NaN') WHERE item_key='001-I012'")
         db.execute("DELETE FROM meta WHERE key='sale_shape'")
         db.commit()
-        before = db.execute("SELECT payload FROM sales WHERE sale_key='001-S5001'").fetchone()[0]
         eb.reshape_sales(db, env.cfg)
-        self.assertEqual(db.execute("SELECT payload FROM sales WHERE sale_key='001-S5001'").fetchone()[0], before)
+        s1 = json.loads(db.execute("SELECT payload FROM sales WHERE sale_key='001-S5001'").fetchone()[0])
+        self.assertEqual((s1["total"], s1["items"][0]["price"]), (8000.0, 8000.0))
         self.assertEqual(db.execute("SELECT value FROM meta WHERE key='sale_shape'").fetchone()[0], eb.SALE_SHAPE)
         eb.emit_sale(db, env.cfg, "001-S5000")  # unchanged in Edge: still nothing new to send
         self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], queued)

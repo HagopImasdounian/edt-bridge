@@ -6,7 +6,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Added
 
-- A sale now carries each piece in full, not only its key and name: sale price, tax, retail price, discount, vendor style code, style, barcode, stock number, metal, size, length, image and store. This applies to `sale` events and to `/v1/sales`. Sales already stored are rebuilt once on the first run and are not sent to destinations again.
+- A sale now carries each piece in full, not only its key and name: sale price, tax, retail price, discount, vendor style code, style, barcode, stock number, metal, size, length, image and store. This applies to `sale` events and to `/v1/sales`. Sales already stored get the new details once on the first run, keep their own lines and totals, and are not sent to destinations again.
 - Web interface: the inventory can be listed by SKU or by piece. A piece opens to its own page with every field Edge holds on it and its sale. A SKU opens to a page showing what all its pieces share and which fields differ between them.
 - Optional database encryption. Set `db_key_env` and the database file is AES-256 encrypted with SQLCipher (`pip install sqlcipher3-binary`, the one optional package). `encrypt` converts an existing database. The bridge refuses to start unencrypted when a key is configured.
 

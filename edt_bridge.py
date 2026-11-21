@@ -573,10 +573,24 @@ SALE_SHAPE = "2"  # raise when sale_item changes, so stored sales are rebuilt on
 
 def sale_amount(value):
     """A sale price or tax as a number. Text or "NaN" here raises, so the file is set aside."""
-    number = float(value or 0)
+    try:
+        number = float(value or 0)
+    except OverflowError:
+        number = math.inf
     if not math.isfinite(number):
         raise ValueError("a sale amount is not a number")
     return number
+
+
+def discount_of(retail, price):
+    """Ticket price minus what it sold for. None when either is missing or the answer is not a number."""
+    if retail is None or price is None:
+        return None
+    try:
+        d = round(float(retail) - float(price), 2)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return d if math.isfinite(d) else None
 
 
 def sale_item(item_key, sku, d):
@@ -589,7 +603,7 @@ def sale_item(item_key, sku, d):
         "category": d.get("CategoryName"), "vendor": vendor_name(d),
         "tax": sale_amount(d.get("ItemSaleTax")),
         "retail_price": retail,
-        "discount": round(retail - price, 2) if retail is not None else None,
+        "discount": discount_of(retail, price),
         "vendor_style_code": d.get("ItemVendStyleCode"), "style": d.get("ItemStyle"),
         "barcode": d.get("ItemVendBarCode"), "stock_no": d.get("ItemStockNo"),
         "metal_type": d.get("ItemMetalType"), "metal_color": d.get("ItemMetalColor"),
@@ -771,27 +785,43 @@ def resku(db, cfg):
 
 
 def reshape_sales(db, cfg):
-    """If the shape of a stored sale changed with this version, build every stored sale again.
-    Nothing is queued: a destination only hears about a sale when Edge changes it."""
+    """If the shape of a stored sale changed with this version, add the new details to every
+    stored sale. A stored sale keeps its own lines, prices and total: only what is missing on
+    each line is filled in from the piece. Nothing is queued: a destination only hears about
+    a sale when Edge changes it."""
     have = db.execute("SELECT value FROM meta WHERE key='sale_shape'").fetchone()
     if have and have[0] == SALE_SHAPE:
         return
     n = 0
     for r in db.execute("SELECT sale_key, payload FROM sales").fetchall():
-        if json.loads(r["payload"]).get("status") == "cancelled":
-            continue
-        try:
-            sale = build_sale(db, cfg, r["sale_key"])
-        except (TypeError, ValueError):
-            continue  # an amount that is not a number: leave this sale as it was stored
-        if sale:
+        sale = json.loads(r["payload"])
+        changed = False
+        for line in sale.get("items") or []:
+            row = db.execute("SELECT sku, data FROM items WHERE item_key=?", (line.get("item_key"),)).fetchone()
+            if not row:
+                continue
+            d = json.loads(row["data"])
+            try:
+                full = sale_item(line["item_key"], row["sku"], d)
+            except (TypeError, ValueError):
+                d = dict(d, ItemSalePrice=0, ItemSaleTax=0)  # an amount that is not a number
+                full = sale_item(line["item_key"], row["sku"], d)
+                full["tax"] = None
+            if (d.get("ItemSaleKey") or None) != r["sale_key"]:
+                full["tax"] = None  # the piece has since moved to another sale: that tax is not this sale's
+            full["discount"] = discount_of(full["retail_price"], line.get("price"))
+            for field, value in full.items():
+                if field not in line:  # what the sale already says is never replaced
+                    line[field] = value
+                    changed = True
+        if changed:
             db.execute("UPDATE sales SET digest=?, payload=? WHERE sale_key=?",
                        (digest_of(sale), json.dumps(sale), r["sale_key"]))
             n += 1
     db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('sale_shape', ?)", (SALE_SHAPE,))
     db.commit()
     if n:
-        log.info("sale details changed with this version: %d stored sales rebuilt, none re-sent", n)
+        log.info("sale details changed with this version: %d stored sales filled in, none re-sent", n)
 
 
 def process_inbox(db, cfg, dry_run=False):
@@ -2421,7 +2451,7 @@ def to_number(value):
             return None
         number = float(value)
         return number if math.isfinite(number) else None  # "NaN" and "inf" are not prices
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
