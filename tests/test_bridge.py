@@ -1666,8 +1666,12 @@ class TestWebUiAccess(unittest.TestCase):
         self.assertEqual(self.via_tunnel(token, pw=None), 401)
         self.assertEqual(self.via_tunnel(token, pw="wrong"), 401)
 
-    def test_local_requests_need_only_the_password(self):
-        self.assertEqual(fetch(self.port, "/", None, self.basic("pw-correct"))[0], 200)
+    def test_local_requests_without_a_token_are_refused(self):
+        # With Access set, leaving the proxy headers off does not skip the token check.
+        self.assertEqual(fetch(self.port, "/", None, self.basic("pw-correct"))[0], 403)
+        self.assertEqual(fetch(self.port, "/api/customers", None, self.basic("pw-correct"))[0], 403)
+        token = {"Cf-Access-Jwt-Assertion": self.rsa.jwt(good_claims())}
+        self.assertEqual(fetch(self.port, "/", None, dict(self.basic("pw-correct"), **token))[0], 200)
 
 
 

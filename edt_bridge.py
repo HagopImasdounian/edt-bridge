@@ -40,9 +40,9 @@ Setup
 Web interface: `serve` opens on http://127.0.0.1:8787 and only this machine can
 reach it; it will not listen on any other address. To open it to others, point
 a Cloudflare Tunnel at it, put Cloudflare Access in front of the hostname, and
-set ui.cloudflare_access (team_domain, aud). A request that arrives through a
-tunnel or proxy without a valid Access token is refused. ui.password_env adds a
-password on top.
+set ui.cloudflare_access (team_domain, aud). Once that is set, every request
+needs a valid Access token, including one made on this machine. ui.password_env
+adds a password on top.
 
 Data API: `api` answers read-only JSON on http://127.0.0.1:8788 for other systems.
   GET /v1/inventory                 one row per SKU: quantity, serial numbers, per store
@@ -1775,8 +1775,9 @@ def cmd_serve(cfg, config_path=None):
             if not came_through_proxy(self.headers) and not local_host(self.headers, port):
                 self.reply(403, "Forbidden", "text/plain; charset=utf-8")
                 return False
-            if came_through_proxy(self.headers):
-                # Through a tunnel: only with the token Cloudflare Access signs.
+            if came_through_proxy(self.headers) or verifier:
+                # Through a tunnel, or whenever Cloudflare Access is set: only with the token
+                # Access signs. A caller on this machine cannot skip it by leaving the headers off.
                 if not verifier or not verifier.verify(self.headers.get("Cf-Access-Jwt-Assertion", "")):
                     self.reply(403, "Forbidden", "text/plain; charset=utf-8")
                     return False

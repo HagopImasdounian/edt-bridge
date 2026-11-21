@@ -22,7 +22,7 @@ The bridge assumes the server is yours, the people who use it are not all equall
 |---|---|---|
 | Loopback only | The interface and the API listen on `127.0.0.1`. There is no setting to open them to the network. | Reaching customer data from the network without going through your tunnel |
 | Cloudflare Tunnel | The only way in is an outbound tunnel. The server needs no open inbound web port. | Port scans and direct attacks on the server |
-| Cloudflare Access, checked by the bridge | A request through a tunnel or proxy must carry the token Access signs. The bridge checks signature, audience, issuer and expiry itself. | A misrouted tunnel, a second hostname with no policy, or a caller on the server who skips Access |
+| Cloudflare Access, checked by the bridge | Once Access is set for the interface or the API, every request must carry the token Access signs, including one made on the server itself. The bridge checks signature, audience, issuer and expiry itself. | A misrouted tunnel, a second hostname with no policy, or a caller on the server who skips Access |
 | API keys | Shown once, stored only as a SHA-256 hash, optional expiry, revocable. | A stolen database revealing working keys |
 | Scopes | `inventory`, `sales`, `customers` and `bronze`. Names, emails and phones go only to `customers`. Raw Edge records go only to `bronze`. | A key reading more than it needs |
 | Limits | A rate limit per key, a lockout after 10 bad keys in 5 minutes, and at most 16 requests at once. | Key guessing and floods |

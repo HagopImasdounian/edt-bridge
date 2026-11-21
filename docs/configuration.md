@@ -41,7 +41,7 @@ Settings are merged one level deep. A top-level key in your file replaces the de
 | `ui.cloudflare_access.team_domain` | string | `yourteam.cloudflareaccess.com` | Your Cloudflare Zero Trust team domain. |
 | `ui.cloudflare_access.aud` | string | `""` | The Application Audience tag of the Access application that protects the interface. 64 lowercase hex characters. |
 
-With `aud` empty and the placeholder team domain, the interface refuses any request that came through a tunnel or proxy. With both filled in, it accepts those requests only when they carry a valid Access token. Filling in one and not the other stops `serve` with an error.
+With `aud` empty and the placeholder team domain, the interface refuses any request that came through a tunnel or proxy. With both filled in, every request needs a valid Access token, including one made on the server itself. Filling in one and not the other stops `serve` with an error.
 
 ## The `api` block
 
