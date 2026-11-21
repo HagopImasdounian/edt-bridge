@@ -141,6 +141,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -567,6 +568,36 @@ def enqueue(db, cfg, event, key, payload, raw=None):
                    (dest["name"], event, key, json.dumps(body, default=str), now_iso()))
 
 
+SALE_SHAPE = "2"  # raise when sale_item changes, so stored sales are rebuilt once
+
+
+def sale_amount(value):
+    """A sale price or tax as a number. Text or "NaN" here raises, so the file is set aside."""
+    number = float(value or 0)
+    if not math.isfinite(number):
+        raise ValueError("a sale amount is not a number")
+    return number
+
+
+def sale_item(item_key, sku, d):
+    """One piece inside a sale: what it is, and what happened to its price in this sale."""
+    price = sale_amount(d.get("ItemSalePrice"))
+    retail = to_number(d.get("ItemRetailPrice"))
+    return {
+        "item_key": item_key, "sku": sku, "name": d.get("ItemDesc"),
+        "price": price, "serial_number": d.get("ItemSerialNumber"),
+        "category": d.get("CategoryName"), "vendor": vendor_name(d),
+        "tax": sale_amount(d.get("ItemSaleTax")),
+        "retail_price": retail,
+        "discount": round(retail - price, 2) if retail is not None else None,
+        "vendor_style_code": d.get("ItemVendStyleCode"), "style": d.get("ItemStyle"),
+        "barcode": d.get("ItemVendBarCode"), "stock_no": d.get("ItemStockNo"),
+        "metal_type": d.get("ItemMetalType"), "metal_color": d.get("ItemMetalColor"),
+        "size": d.get("ItemSize"), "length": d.get("ItemLength"),
+        "image": d.get("ItemImage"), "store_id": d.get("ItemStoreId"),
+    }
+
+
 def build_sale(db, cfg, sale_key):
     """Group every sold or layaway item that shares a sale key into one sale."""
     rows = db.execute("SELECT item_key, state, sku, data FROM items "
@@ -577,14 +608,10 @@ def build_sale(db, cfg, sale_key):
     items, total, tax, first = [], 0.0, 0.0, json.loads(rows[0]["data"])
     for r in rows:
         d = json.loads(r["data"])
-        price = float(d.get("ItemSalePrice") or 0)
-        total += price
-        tax += float(d.get("ItemSaleTax") or 0)
-        items.append({
-            "item_key": r["item_key"], "sku": r["sku"], "name": d.get("ItemDesc"),
-            "price": price, "serial_number": d.get("ItemSerialNumber"),
-            "category": d.get("CategoryName"), "vendor": vendor_name(d),
-        })
+        line = sale_item(r["item_key"], r["sku"], d)
+        total += line["price"]
+        tax += line["tax"]
+        items.append(line)
     customer = None
     cust_key = first.get("ItemSaleCustKey")
     if cust_key:
@@ -741,6 +768,30 @@ def resku(db, cfg):
     if not have or have[0] != want:
         db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('sku_fields', ?)", (want,))
         db.commit()
+
+
+def reshape_sales(db, cfg):
+    """If the shape of a stored sale changed with this version, build every stored sale again.
+    Nothing is queued: a destination only hears about a sale when Edge changes it."""
+    have = db.execute("SELECT value FROM meta WHERE key='sale_shape'").fetchone()
+    if have and have[0] == SALE_SHAPE:
+        return
+    n = 0
+    for r in db.execute("SELECT sale_key, payload FROM sales").fetchall():
+        if json.loads(r["payload"]).get("status") == "cancelled":
+            continue
+        try:
+            sale = build_sale(db, cfg, r["sale_key"])
+        except (TypeError, ValueError):
+            continue  # an amount that is not a number: leave this sale as it was stored
+        if sale:
+            db.execute("UPDATE sales SET digest=?, payload=? WHERE sale_key=?",
+                       (digest_of(sale), json.dumps(sale), r["sale_key"]))
+            n += 1
+    db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('sale_shape', ?)", (SALE_SHAPE,))
+    db.commit()
+    if n:
+        log.info("sale details changed with this version: %d stored sales rebuilt, none re-sent", n)
 
 
 def process_inbox(db, cfg, dry_run=False):
@@ -962,6 +1013,7 @@ def run_once(cfg, dry_run=False):
     db = open_db(cfg, dry_run)
     try:
         resku(db, cfg)
+        reshape_sales(db, cfg)
         process_inbox(db, cfg, dry_run)
         if dry_run:
             rows = db.execute("SELECT dest, event, key, payload FROM outbox WHERE state='pending' "
@@ -1204,14 +1256,14 @@ function searchBox(placeholder, value, onchange) {
 }
 
 // ---- Inventory: one row per SKU, opens to the pieces under it
-function piecesTable(box, sku) {
+function piecesTable(box, sku, plain) {
   api("pieces?sku=" + encodeURIComponent(sku)).then(function (rows) {
-    put(box, h("table", null,
+    put(box, sku && !plain ? h("p", {class: "sub"}, h("a", {href: "#/sku/" + encodeURIComponent(sku)}, "What these pieces have in common")) : null, h("table", null,
       h("thead", null, h("tr", null, h("th", null, "Serial number"), h("th", {class: "hide-sm"}, "Item key"), h("th", null, "Status"),
         h("th", {class: "hide-sm"}, "Store"), h("th", {class: "hide-sm"}, "Location"), h("th", {class: "num"}, "Price"), h("th", null, "Sale"))),
       h("tbody", null, rows.map(function (p) {
         var sold = p.state === "sold" || p.state === "layaway";
-        return h("tr", null, h("td", null, p.serial_number || h("span", {class: "sub"}, "none")), h("td", {class: "hide-sm"}, p.item_key), stateCell(p.state),
+        return h("tr", null, h("td", null, h("a", {href: "#/item/" + encodeURIComponent(p.item_key)}, p.serial_number || "No serial number")), h("td", {class: "hide-sm"}, p.item_key), stateCell(p.state),
           h("td", {class: "hide-sm"}, p.store_id), h("td", {class: "hide-sm"}, p.location || ""),
           h("td", {class: "num"}, money(sold ? p.sale_price : p.current_price != null ? p.current_price : p.retail_price)),
           h("td", null, p.sale_key ? h("a", {href: "#/sales?q=" + encodeURIComponent(p.sale_key)}, p.sale_key) : "",
@@ -1221,18 +1273,44 @@ function piecesTable(box, sku) {
 }
 function inventory(params) {
   var app = document.getElementById("app"), q = params.get("q") || "", stock = "in", page = 0;
+  var by = params.get("by") === "piece" ? "piece" : "sku";
   var stats = h("div", {class: "stats"}), list = h("div");
-  var seg = h("div", {class: "seg"}, [["in", "In stock"], ["all", "All"]].map(function (o) {
-    return h("button", {class: o[0] === stock ? "on" : "", onclick: function (e) {
-      stock = o[0]; page = 0; [].forEach.call(seg.children, function (b) { b.className = ""; }); e.target.className = "on"; load();
-    }}, o[1]);
-  }));
+  function switcher(options, current, pick) {
+    var box = h("div", {class: "seg"}, options.map(function (o) {
+      return h("button", {class: o[0] === current ? "on" : "", onclick: function (e) {
+        [].forEach.call(box.children, function (b) { b.className = ""; }); e.target.className = "on"; page = 0; pick(o[0]); load();
+      }}, o[1]);
+    }));
+    return box;
+  }
+  var seg = switcher([["in", "In stock"], ["all", "All"]], stock, function (v) { stock = v; });
+  var view = switcher([["sku", "By SKU"], ["piece", "By piece"]], by, function (v) { by = v; });
   put(app, h("h1", null, "Inventory"), stats,
-    h("div", {class: "bar"}, searchBox("Search SKU, name, vendor or serial number", q, function (v) { q = v; page = 0; load(); }), seg), list);
+    h("div", {class: "bar"}, searchBox("Search SKU, name, vendor or serial number", q, function (v) { q = v; page = 0; load(); }), view, seg), list);
   api("summary").then(function (s) {
     put(stats, stat(count(s.skus_in_stock), "SKUs in stock"), stat(count(s.pieces_available), "pieces in stock"), stat(count(s.skus), "SKUs on record"));
   }).catch(function () {});
+  function loadPieces() {
+    api("piece_list?stock=" + stock + "&page=" + page + "&q=" + encodeURIComponent(q)).then(function (res) {
+      put(list, res.rows.length ? h("div", {class: "card"}, h("table", null,
+        h("thead", null, h("tr", null, h("th", null, "Serial number"), h("th", null, "SKU"), h("th", null, "Name"), h("th", null, "Status"),
+          h("th", {class: "hide-sm"}, "Store"), h("th", {class: "num"}, "Price"))),
+        h("tbody", null, res.rows.map(function (p) {
+          var sold = p.state === "sold" || p.state === "layaway";
+          var go = function () { location.hash = "#/item/" + encodeURIComponent(p.item_key); };
+          return h("tr", {class: "open-able", tabindex: "0", onclick: go, onkeydown: function (e) { if (e.key === "Enter") go(); }},
+            h("td", null, p.serial_number || h("span", {class: "sub"}, "none"), h("div", {class: "sub"}, p.item_key)),
+            h("td", {class: "sku"}, p.sku || h("span", {class: "off"}, "No SKU")),
+            h("td", null, p.name || "", h("div", {class: "sub"}, [p.vendor, p.category].filter(Boolean).join(", "))),
+            stateCell(p.state), h("td", {class: "hide-sm"}, p.store_id),
+            h("td", {class: "num"}, money(sold ? p.sale_price : p.current_price != null ? p.current_price : p.retail_price)));
+        }))))
+        : h("div", {class: "card empty"}, q ? "Nothing matches that search." : "No inventory yet. It appears here after the first file from Edge is processed."),
+        pager(res, page, function (p) { page = p; load(); window.scrollTo(0, 0); }));
+    }).catch(fail(list));
+  }
   function load() {
+    if (by === "piece") return loadPieces();
     api("skus?stock=" + stock + "&page=" + page + "&q=" + encodeURIComponent(q)).then(function (res) {
       var rows = res.rows.map(function (r) {
         var price = r.price_from == null ? "" : r.price_from === r.price_to ? money(r.price_from) : money(r.price_from) + " to " + money(r.price_to);
@@ -1351,6 +1429,61 @@ function customer(key) {
   }).catch(fail(app));
 }
 
+// ---- One piece, and one SKU
+function shown(v) {
+  return typeof v === "string" && /^\d{4}-\d{2}-\d{2}T/.test(v) ? day(v) : v === true ? "Yes" : v === false ? "No" : v;
+}
+function item(key) {
+  var app = document.getElementById("app");
+  put(app, h("div", {class: "sub"}, "Loading"));
+  api("piece?key=" + encodeURIComponent(key)).then(function (d) {
+    var p = d.piece, sold = p.state === "sold" || p.state === "layaway", s = d.sale;
+    var line = s ? s.items.filter(function (i) { return i.item_key === p.item_key; })[0] : null;
+    var c = s && s.customer;
+    put(app, h("a", {class: "back", href: "#/inventory?by=piece"}, "All pieces"), h("h1", null, p.name || p.item_key),
+      h("div", {class: "stats"}, stat(STATES[p.state] || p.state, "status"),
+        stat(money(p.current_price != null ? p.current_price : p.retail_price), "current price"),
+        line ? stat(money(line.price), "sold for") : null),
+      h("div", {class: "cols"},
+        h("div", null, h("h2", {style: "margin-top:0"}, "This piece"), rows([["Item key", p.item_key], ["Serial number", p.serial_number],
+          ["SKU", p.sku ? h("a", {href: "#/sku/" + encodeURIComponent(p.sku)}, p.sku) : null],
+          ["Other pieces with this SKU", d.siblings > 1 ? count(d.siblings - 1) : null],
+          ["SKU taken from", d.sku_source ? label_js(d.sku_source) : null],
+          ["Vendor", p.vendor], ["Category", p.category], ["Style", p.style], ["Vendor style code", p.vendor_style_code],
+          ["Barcode", p.barcode], ["Stock number", p.stock_no], ["Store", p.store_id], ["Location", p.location],
+          ["Retail price", p.retail_price != null && p.retail_price !== "" ? money(p.retail_price) : null],
+          ["Special price", p.special_price ? money(p.special_price) : null],
+          ["Metal", [p.metal_type, p.metal_color].filter(Boolean).join(", ")], ["Size", p.size], ["Length", p.length],
+          ["Image file", p.image], ["Entered in Edge", p.date_entered ? day(p.date_entered) : null],
+          ["Last changed here", d.updated_at ? day(d.updated_at) : null]]),
+          sold ? h("div", null, h("h2", null, p.state === "layaway" ? "Layaway" : "Sale"), s ? rows([
+            ["Sale number", h("a", {href: "#/sales?q=" + encodeURIComponent(s.sale_key)}, s.sale_key)], ["Date", s.date ? day(s.date) : null],
+            ["Sold for", line ? money(line.price) : null], ["Tax", line && line.tax != null ? money(line.tax) : null],
+            ["Discount from retail", line && line.discount ? money(line.discount) : null],
+            ["Customer", c ? h("a", {href: "#/customer/" + encodeURIComponent(c.key)}, [c.first_name, c.last_name].filter(Boolean).join(" ") || c.key) : null],
+            ["Pieces in the sale", s.items.length]]) : h("div", {class: "card empty"}, "Edge marks this piece sold but sent no sale number.")) : null),
+        h("div", null, h("h2", {style: "margin-top:0"}, "Everything else Edge holds"), rows(d.extra.map(function (x) { return [x[0], shown(x[1])]; })))));
+  }).catch(fail(app));
+}
+function label_js(f) { return f.replace(/^Item/, "").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase(); }
+function skuPage(sku) {
+  var app = document.getElementById("app"), list = h("div", null, h("div", {class: "sub"}, "Loading"));
+  put(app, h("div", {class: "sub"}, "Loading"));
+  api("sku?sku=" + encodeURIComponent(sku)).then(function (d) {
+    var r = d.sku, price = r.price_from == null ? "" : r.price_from === r.price_to ? money(r.price_from) : money(r.price_from) + " to " + money(r.price_to);
+    put(app, h("a", {class: "back", href: "#/inventory"}, "All SKUs"), h("h1", null, r.name || r.sku),
+      h("div", {class: "stats"}, stat(count(r.available), "in stock"), stat(count(r.sold + r.layaway), "sold or on layaway"), price ? stat(price, "price") : null),
+      h("div", {class: "cols"},
+        h("div", null, h("h2", {style: "margin-top:0"}, d.counted === 1 ? "The one piece under this SKU" : "What all " + count(d.counted) + " pieces share"),
+          rows([["SKU", r.sku]].concat(d.common.map(function (x) { return [x[0], shown(x[1])]; })))),
+        h("div", null, h("h2", {style: "margin-top:0"}, "What differs from piece to piece"),
+          d.differs.length ? h("div", {class: "panel"}, h("p", null, d.differs.join(", ")), h("p", {class: "sub"}, "Open a piece below to see its own values."))
+            : h("div", {class: "card empty"}, d.counted === 1 ? "Only one piece, so nothing to compare." : "Nothing. Every field matches."))),
+      h("h2", null, "Pieces"), h("div", {class: "card"}, list));
+    piecesTable(list, r.sku, true);
+  }).catch(fail(app));
+}
+
 // ---- Settings
 var FIELDS = [
   ["timezone", "Time zone", "Edge sends times with no zone. This is the store's zone, like America/Toronto.", "text"],
@@ -1461,13 +1594,16 @@ function route() {
   var parts = location.hash.replace(/^#\/?/, "").split("?"), path = parts[0].split("/"), params = new URLSearchParams(parts[1] || "");
   var view = path[0] || "inventory";
   [].forEach.call(document.querySelectorAll("nav a"), function (a) {
-    a.className = (a.dataset.v === view || (view === "customer" && a.dataset.v === "customers")) ? "on" : "";
+    a.className = (a.dataset.v === view || (view === "customer" && a.dataset.v === "customers")
+      || ((view === "item" || view === "sku") && a.dataset.v === "inventory")) ? "on" : "";
   });
   window.scrollTo(0, 0);
   if (view === "settings") settings();
   else if (view === "sales") sales(params);
   else if (view === "customers") customers(params);
   else if (view === "customer") customer(decodeURIComponent(path.slice(1).join("/")));
+  else if (view === "item") item(decodeURIComponent(path.slice(1).join("/")));
+  else if (view === "sku") skuPage(decodeURIComponent(path.slice(1).join("/")));
   else inventory(params);
 }
 window.addEventListener("hashchange", route);
@@ -1488,10 +1624,47 @@ CUSTOMER_SHOWN = {"CustomerKey", "CustomerFirstName", "CustomerLastName", "Custo
                   "CustomerInactive", "CustomerDateEntered", "CustomerImage", "CustomerTransfer"}
 
 
+# Fields of a piece the page shows by name. Everything else Edge sent is listed under them.
+ITEM_SHOWN = {"ItemKey", "ItemStatus", "ItemStoreId", "ItemStockNo", "ItemDesc", "ItemStyle", "CategoryName",
+              "ItemVendStyleCode", "ItemVendBarCode", "ItemSerialNumber", "ItemRetailPrice",
+              "ItemCurrentPrice", "ItemSpecialPrice", "ItemMetalType", "ItemMetalColor", "ItemSize",
+              "ItemLength", "ItemImage", "ItemLocation", "ItemSaleKey", "ItemDateEntered",
+              "ItemSaleDate", "ItemSalePrice", "ItemSaleTax", "ItemSaleCustKey"}
+
+
 def label_of(field):
-    """CustomerWeddingAnniv -> Wedding anniv"""
-    words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", re.sub(r"^Customer", "", field)).split()
-    return " ".join(words).capitalize()
+    """CustomerWeddingAnniv -> Wedding anniv, ItemMetalWeight -> Metal weight"""
+    words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", re.sub(r"^(Customer|Item)", "", field)).split()
+    return " ".join(words).replace("_", " ").capitalize()
+
+
+def filled(v):
+    """True for a plain value Edge actually filled in."""
+    return not isinstance(v, (list, dict)) and v not in (None, "")
+
+
+def sku_common(datas):
+    """What the pieces under one SKU share, and what differs between them.
+    Returns ([[label, value], ...], [label, ...])."""
+    if not datas:
+        return [], []
+    common, differs, fields = [], [], []
+    for d in datas:  # every field any piece has, in the order Edge sends them
+        fields += [f for f in d if f not in fields]
+    for field in fields:
+        values = [d.get(field) for d in datas]
+        if not any(filled(v) for v in values):
+            continue
+        if all(v == values[0] for v in values):
+            common.append([label_of(field), values[0]])
+        else:
+            differs.append(label_of(field))
+    vendors = {vendor_name(d) for d in datas}
+    if len(vendors) > 1:
+        differs.insert(0, "Vendor")
+    elif vendor_name(datas[0]):
+        common.insert(0, ["Vendor", vendor_name(datas[0])])
+    return common, differs
 
 
 def ui_query(db, cfg, path, q):
@@ -1543,6 +1716,42 @@ def ui_query(db, cfg, path, q):
             "WHEN 'available' THEN 0 WHEN 'layaway' THEN 1 WHEN 'sold' THEN 2 ELSE 3 END, item_key "
             "LIMIT 500", (sku,)).fetchall()
         return [dict(r) for r in rows]
+
+    if path == "piece_list":  # one row per piece, for the "by piece" view
+        where = ["state = 'available'" if q.get("stock") == "in" else "state <> 'removed'"]
+        args = []
+        if searching:
+            where.append("(sku LIKE ? OR name LIKE ? OR vendor LIKE ? OR serial_number LIKE ? OR item_key LIKE ?)")
+            args += [like] * 5
+        clause = " WHERE " + " AND ".join(where)
+        rows = db.execute(f"SELECT * FROM pieces{clause} ORDER BY (sku IS NULL OR sku = ''), sku, item_key LIMIT ? OFFSET ?",
+                          args + [PAGE_SIZE, page * PAGE_SIZE]).fetchall()
+        return {"total": one(f"SELECT COUNT(*) FROM pieces{clause}", args), "rows": [dict(r) for r in rows]}
+
+    if path == "piece":  # one piece with everything Edge holds on it
+        row = db.execute("SELECT item_key, state, sku, sku_source, updated_at, data FROM items WHERE item_key=?",
+                         (q.get("key", ""),)).fetchone()
+        if not row:
+            return None
+        data = json.loads(row["data"])
+        piece = item_event(row["item_key"], data, row["state"], row["sku"], cfg)
+        sale = db.execute("SELECT payload FROM sales WHERE sale_key=?", (piece["sale_key"],)).fetchone() \
+            if piece["sale_key"] else None
+        return {"piece": piece, "sku_source": row["sku_source"], "updated_at": row["updated_at"],
+                "extra": [[label_of(k), v] for k, v in data.items() if k not in ITEM_SHOWN and filled(v)],
+                "sale": json.loads(sale["payload"]) if sale else None,
+                "siblings": one("SELECT COUNT(*) FROM items WHERE sku=? AND state <> 'removed'", (row["sku"],))
+                if row["sku"] else 0}
+
+    if path == "sku":  # one SKU: what its pieces have in common, and the pieces
+        sku = q.get("sku", "")
+        head = db.execute("SELECT * FROM skus WHERE sku=?", (sku,)).fetchone()
+        if not sku or not head:
+            return None
+        rows = db.execute("SELECT data FROM items WHERE sku=? AND state <> 'removed' ORDER BY item_key",
+                          (sku,)).fetchall()
+        common, differs = sku_common([json.loads(r["data"]) for r in rows])
+        return {"sku": dict(head), "counted": len(rows), "common": common, "differs": differs}
 
     if path == "sales":
         clause, args = "", []
@@ -2208,7 +2417,10 @@ def to_number(value):
     try:
         if isinstance(value, str):
             value = value.replace(",", "").replace("$", "").strip()
-        return None if value in (None, "") else float(value)
+        if value in (None, ""):
+            return None
+        number = float(value)
+        return number if math.isfinite(number) else None  # "NaN" and "inf" are not prices
     except (TypeError, ValueError):
         return None
 
@@ -2322,7 +2534,10 @@ def silver_sale(sale, cfg):
     if sale.get("status") == "completed" and not sale.get("total"):
         issues.append(issue("zero_total", "the sale adds up to zero"))
     for i in sale.get("items") or []:
-        i["name"] = clean_text(i.get("name"))
+        for field in ("name", "vendor_style_code", "style", "barcode", "stock_no", "metal_type",
+                      "metal_color", "size", "length"):
+            if field in i:
+                i[field] = clean_text(i[field])
         i["serial_number"] = (clean_text(i.get("serial_number")) or "").upper() or None
         if not i.get("sku"):
             issues.append(issue("item_without_sku", f"piece {i.get('item_key')} has no reference"))
