@@ -913,8 +913,19 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 _opener = urllib.request.build_opener(NoRedirect)
 
 
+def safe_url(url):
+    """https anywhere, or plain http only to this machine. Anything else would send customer
+    details and the token in clear text."""
+    u = urlparse(str(url or ""))
+    if u.scheme == "https" and u.hostname:
+        return True
+    return u.scheme == "http" and (u.hostname in LOOPBACK or (u.hostname or "").startswith("127."))
+
+
 def http_post(url, body, headers):
     """Returns (status, text). status 0 means the request never got an answer."""
+    if not safe_url(url):
+        return 0, "refused: a destination must use https:// (plain http only to this machine)"
     req = urllib.request.Request(url, data=body.encode("utf-8"), method="POST", headers={
         "Content-Type": "application/json", "User-Agent": f"edt-bridge/{VERSION}", **headers})
     try:

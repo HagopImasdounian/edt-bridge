@@ -722,6 +722,15 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(db.execute("SELECT sku FROM items WHERE item_key='001-I005'").fetchone()[0], "")
         db.close()
 
+    def test_plain_http_destinations_are_refused_except_this_machine(self):
+        for url in ("http://example.com/edt", "ftp://example.com/x", "https:///x", "file:///etc/passwd", ""):
+            self.assertFalse(eb.safe_url(url), url)
+            status, text = eb.http_post(url, "{}", {})
+            self.assertEqual(status, 0, url)
+            self.assertIn("refused", text)
+        for url in ("https://example.com/edt", "http://127.0.0.1:9/x", "http://localhost/x", "http://[::1]/x"):
+            self.assertTrue(eb.safe_url(url), url)
+
     def test_webhook_delivery_sent_and_permanent_failure(self):
         received, status = [], {"code": 200}
 

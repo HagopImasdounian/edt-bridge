@@ -103,7 +103,7 @@ A destination is where the bridge sends events. Each one has its own queue, so a
 |---|---|---|---|---|
 | `name` | string | required | both | Unique label. Shown in `status`. |
 | `type` | string | `webhook` | both | `webhook` or `plugin`. Anything other than `plugin` is a webhook. |
-| `url` | string | required for webhook | webhook | Where to POST. |
+| `url` | string | required for webhook | webhook | Where to POST. Must be `https://`. Plain `http://` is refused unless it points at this machine. |
 | `token` or `token_env` | string | none | both | Bearer token. A webhook sends it as `Authorization: Bearer ...`. A plugin reads it with `bridge.secret`. |
 | `events` | list | all four | both | Any of `sale`, `stock`, `item`, `customer`. For a plugin, leaving it out lets the plugin's own `EVENTS` decide. |
 | `batch_size` | integer | `100` | webhook | Events per request. |
