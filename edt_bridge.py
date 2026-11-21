@@ -131,7 +131,8 @@ already exists. With the key set, the bridge refuses to start rather than fall b
 to an unencrypted database. Lose the key and the data cannot be read. The key lives
 on the same server, so this protects a copied file, a backup or a disk snapshot,
 not a server someone has already taken over. Set retention_days to 0 as well, or
-the processed Edge files keep the same details in plain text.
+the processed Edge files keep the same details in plain text (social security
+numbers are taken out of the copies kept).
 """
 
 import argparse
@@ -714,12 +715,54 @@ def process_customers(db, cfg, records):
     return changed
 
 
-def put_away(path, folder, file_hash):
+SSN_FIELDS = ("CustomerSSNO",)
+
+
+def drop_ssn(obj):
+    """obj with every social security number field removed, and how many were removed."""
+    if isinstance(obj, dict):
+        out, n = {}, 0
+        for k, v in obj.items():
+            if k in SSN_FIELDS:
+                n += 1
+                continue
+            out[k], m = drop_ssn(v)
+            n += m
+        return out, n
+    if isinstance(obj, list):
+        out, n = [], 0
+        for v in obj:
+            v, m = drop_ssn(v)
+            out.append(v)
+            n += m
+        return out, n
+    return obj, 0
+
+
+def put_away(path, folder, file_hash, doc=None):
+    """Move a file into completed/ or failed/. When the file was read (doc), a copy without
+    social security numbers is kept instead of the original."""
     os.makedirs(folder, exist_ok=True)
     target = os.path.join(folder, os.path.basename(path))
     if os.path.exists(target):
         base, ext = os.path.splitext(target)
         target = f"{base}.{file_hash[:8]}{ext}"
+    if doc is not None:
+        try:
+            clean, removed = drop_ssn(doc)
+        except RecursionError:
+            log.warning("%s could not be cleaned, deleted it instead of keeping it",
+                        os.path.basename(path))
+            os.remove(path)
+            return
+        if removed:
+            stamp = os.stat(path).st_mtime
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(clean, f)
+            os.utime(target, (stamp, stamp))  # retention still counts from the upload
+            os.remove(path)
+            return
     shutil.move(path, target)
 
 
@@ -771,7 +814,11 @@ def process_inbox(db, cfg, dry_run=False):
         if db.execute("SELECT 1 FROM files WHERE hash=?", (file_hash,)).fetchone():
             log.info("%s was already processed, skipping", name)
             if not dry_run:
-                put_away(path, done_dir, file_hash)
+                try:
+                    seen = json.loads(raw.decode("utf-8-sig"))
+                except (ValueError, UnicodeDecodeError, RecursionError):
+                    seen = None
+                put_away(path, done_dir, file_hash, seen)
             continue
         try:
             doc = json.loads(raw.decode("utf-8-sig"))
@@ -803,7 +850,7 @@ def process_inbox(db, cfg, dry_run=False):
             log.error("%s holds a record that cannot be read (%s), moved to failed/",
                       name, type(e).__name__)
             if not dry_run:
-                put_away(path, failed_dir, file_hash)
+                put_away(path, failed_dir, file_hash, doc)
             continue
         db.execute("INSERT INTO files (hash, name, kind, records, processed_at) VALUES (?,?,?,?,?)",
                    (file_hash, name, kind, len(records), now_iso()))
@@ -813,7 +860,7 @@ def process_inbox(db, cfg, dry_run=False):
             if cfg["retention_days"] <= 0:
                 os.remove(path)
             else:
-                put_away(path, done_dir, file_hash)
+                put_away(path, done_dir, file_hash, doc)
     if not dry_run and cfg["retention_days"] > 0:
         cutoff = time.time() - cfg["retention_days"] * 86400
         for folder in (done_dir, failed_dir):

@@ -30,8 +30,8 @@ The bridge assumes the server is yours, the people who use it are not all equall
 | Audit log | One line per API request: who, what, how many rows. Search text is never logged. | Not knowing who read what |
 | Settings page limits | It changes a short list of keys. It cannot change folders, destinations, secrets or Cloudflare settings. A change needs a custom header and a matching origin. | A web page on another site changing your settings, or a browser user redirecting your data |
 | Host check | Without Cloudflare Access, the interface and `api --local` accept only `127.0.0.1`, `localhost` or `::1` as the Host. | A web page on another site reaching the interface by pointing its own name at your machine |
-| Private files | The database, config and audit log are created readable only by their owner. Settings are written whole, then moved into place. | Other users on the machine reading customer details |
-| No social security numbers | They are dropped as a file is read. They are never stored. | Keeping data you do not need |
+| Private files | The database, config and audit log are created readable only by their owner. Settings are written whole, then moved into place. A processed file moved as is keeps the rights it was uploaded with. | Other users on the machine reading customer details |
+| No social security numbers | They are dropped as a file is read. They are never stored in the database, and they are taken out of the copies of processed files kept in `completed/` and `failed/`. A file that is not readable JSON at all is kept as uploaded in `failed/` until `retention_days` passes. | Keeping data you do not need |
 | Redirects refused | Webhook delivery does not follow redirects. | A bearer token being sent to a place you did not name |
 | Plugin file check | A plugin loads only if the bridge's own user owns it and nobody else can write it. | Another user on the machine planting code |
 | Retention | Processed files are deleted after `retention_days`. | Customer files piling up on disk |

@@ -513,6 +513,29 @@ class TestIngest(unittest.TestCase):
         self.assertNotIn("000-00-0000", data)
         db.close()
 
+    def test_ssn_is_not_kept_in_processed_files(self):
+        env = self.env()
+        env.ingest()
+        env.write("AgainCustomerList.json", base_customers())          # already seen
+        bad = base_customers()[3:4] + [{"PairValue": {"CustomerKey": "9", "Emails": 5}}]
+        env.write("BadCustomerList.json", bad)                          # set aside
+        with self.assertLogs("edt-bridge", level="ERROR"):
+            eb.run_once(env.cfg)
+        kept = []
+        for folder in ("completed", "failed"):
+            for name in os.listdir(os.path.join(env.inbox, folder)):
+                path = os.path.join(env.inbox, folder, name)
+                with open(path) as f:
+                    kept.append((name, f.read()))
+                if name.endswith("CustomerList.json"):
+                    self.assertEqual(os.stat(path).st_mode & 0o077, 0, name)
+        self.assertEqual(len(kept), 4)
+        for name, text in kept:
+            self.assertNotIn("000-00-0000", text, name)
+            self.assertNotIn("CustomerSSNO", text, name)
+        # the rest of the record is still there
+        self.assertIn("PRIYA.patel@example.com", dict(kept)["FullCustomerList.json"])
+
     def test_views(self):
         env = self.env()
         env.ingest()
