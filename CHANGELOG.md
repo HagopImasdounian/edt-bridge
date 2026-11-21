@@ -13,6 +13,12 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - A file the bridge cannot read (wrong shape, text where a number belongs, nesting too deep) is moved to `failed/` and nothing from it is kept. Before, one such file stopped every file after it on every pass.
 - Links in the inbox are never followed. A linked `*ItemList.json` or `*CustomerList.json` is removed unread, and `completed/` or `failed/` are replaced if they are links. Before, the account that uploads could point `completed/` at another folder and have old `.json` files there deleted.
 - A destination that hangs up while sending an error no longer stops the pass.
+- With Cloudflare Access set for the interface, every request needs the Access token, including one made on the server itself.
+- Processed files kept in `completed/` and `failed/` no longer hold social security numbers.
+- New `archive_dir` setting: keep `completed/` and `failed/` outside the upload folder.
+- Inbox files are opened without following links. A file over `max_file_mb` (default 500) goes to `failed/` unread.
+- Destinations must use `https://`. Plain `http://` is allowed only to this machine.
+- A refused delivery logs only its status, not the reply. Delivered events are removed from the outbox after the retention period.
 
 ## [0.1.0] - 2026-11-10
 
