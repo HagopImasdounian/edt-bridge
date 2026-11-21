@@ -760,11 +760,23 @@ class TestIngest(unittest.TestCase):
         self.assertTrue(all(auth == "Bearer tok-fake" for auth, _ in received))
         db = env.db()
         self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox WHERE state='sent'").fetchone()[0], 9)
+        # delivered events go once they are older than the retention period
+        db.execute("UPDATE outbox SET sent_at='2000-01-01T00:00:00+00:00' WHERE id IN "
+                   "(SELECT id FROM outbox WHERE state='sent' LIMIT 4)")
+        db.commit()
+        db.close()
+        eb.run_once(env.cfg)
+        db = env.db()
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox WHERE state='sent'").fetchone()[0], 5)
         db.close()
         # a destination that answers 400 gives up at once (no retries)
         status["code"] = 400
         env2 = Env(tempfile.mkdtemp(dir=self._tmp.name), destinations=env.cfg["destinations"])
-        self.assertFalse(env2.ingest())
+        with self.assertLogs("edt-bridge", level="WARNING") as logged:
+            self.assertFalse(env2.ingest())
+        # only the status reaches the log, never what the destination sent back
+        self.assertTrue(any("(400)" in line for line in logged.output))
+        self.assertFalse(any("400 ok" in line for line in logged.output))
         db = env2.db()
         self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox WHERE state='failed'").fetchone()[0], 9)
         self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox WHERE state='sent'").fetchone()[0], 0)

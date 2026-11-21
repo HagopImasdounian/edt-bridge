@@ -989,6 +989,16 @@ def settle(db, rows, status, text):
     db.commit()
 
 
+def purge_sent(db, cfg):
+    """Delivered events hold customer details too. They go after the retention period
+    (a day at the least). The reply a destination sent back is never logged, only its status;
+    `status` shows it for events that failed."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(cfg["retention_days"], 1))) \
+        .isoformat(timespec="seconds")
+    if db.execute("DELETE FROM outbox WHERE state='sent' AND sent_at < ?", (cutoff,)).rowcount:
+        db.commit()
+
+
 def deliver(db, cfg):
     ok = True
     for dest in cfg["destinations"]:
@@ -1014,7 +1024,7 @@ def deliver(db, cfg):
                     status, text = 0, f"{type(e).__name__}: {e}"
                 settle(db, [r], status, text)
                 if not 200 <= status < 300:
-                    log.warning("%s: %s %s not accepted (%s %s)", dest["name"], r["event"], r["key"], status, text)
+                    log.warning("%s: %s %s not accepted (%s)", dest["name"], r["event"], r["key"], status)
                     ok = False
                     if status in (0, 429) or status >= 500:
                         break  # destination is down or throttling, try again next pass
@@ -1028,7 +1038,7 @@ def deliver(db, cfg):
                 status, text = send_webhook(dest, batch)
                 settle(db, batch, status, text)
                 if not 200 <= status < 300:
-                    log.warning("%s: batch not accepted (%s %s)", dest["name"], status, text)
+                    log.warning("%s: batch not accepted (%s)", dest["name"], status)
                     ok = False
                     break
                 sent += len(batch)
@@ -1053,6 +1063,7 @@ def run_once(cfg, dry_run=False):
             print(f"\n{len(rows)} deliveries would be queued. Nothing was sent or changed.")
             return True
         ok = deliver(db, cfg)
+        purge_sent(db, cfg)
         if ok and cfg.get("heartbeat_url"):
             try:
                 urllib.request.urlopen(cfg["heartbeat_url"], timeout=15).close()

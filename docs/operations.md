@@ -122,13 +122,14 @@ The file is readable by the bridge user only. It rotates at 5 MB and keeps five 
 
 | What | Deleted when |
 |---|---|
-| Processed Edge files in `completed/` | Older than `retention_days` |
+| Processed Edge files in `completed/` (inside `archive_dir` if set, else the inbox) | Older than `retention_days` |
 | Files that were not valid JSON, in `failed/` | Older than `retention_days` |
 | Any file as soon as it is processed | When `retention_days` is `0`. Files already in `failed/` are then kept until you delete them. |
 | Other files in the inbox, such as item photos or test uploads | Older than `retention_days`, or one day if that is smaller |
-| Records in the database (pieces, customers, sales, history, deliveries) | Never |
+| Delivered events in the database's outbox | Older than `retention_days`, or one day if that is smaller |
+| Other records in the database (pieces, customers, sales, history, failed deliveries) | Never |
 | `api_audit.log` | Rotated at 5 MB, five old files kept |
-| Social security numbers | Never stored. Dropped as a file is read. |
+| Social security numbers | Never stored. Dropped as a file is read, and taken out of the copies kept in `completed/` and `failed/`. A file that is not valid JSON is kept as uploaded. |
 
 Points to know:
 
