@@ -793,6 +793,7 @@ def process_inbox(db, cfg, dry_run=False):
     archive = cfg.get("archive_dir") or inbox
     done_dir, failed_dir = os.path.join(archive, "completed"), os.path.join(archive, "failed")
     kept_dirs = [done_dir, failed_dir]
+    max_bytes = int(cfg.get("max_file_mb") or 500) * 1048576
     if os.path.abspath(archive) != os.path.abspath(inbox):
         kept_dirs += [os.path.join(inbox, "completed"), os.path.join(inbox, "failed")]
     # Customers first, so a sale in the same batch can pick up its customer.
@@ -814,8 +815,25 @@ def process_inbox(db, cfg, dry_run=False):
         if time.time() - os.path.getmtime(path) < cfg["settle_seconds"]:
             log.info("%s is still uploading, will pick it up next pass", name)
             continue
-        with open(path, "rb") as f:
-            raw = f.read()
+        try:
+            # O_NOFOLLOW: a link swapped in after the check above is still not followed.
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError as e:
+            log.warning("%s could not be opened (%s), will try again next pass", name, type(e).__name__)
+            continue
+        with os.fdopen(fd, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            if size > max_bytes:
+                raw = None
+            else:
+                raw = f.read()
+        if raw is None:
+            # Too big to read safely. Set aside so it cannot hold up every file after it.
+            log.error("%s is %d MB, over max_file_mb (%d), moved to failed/", name,
+                      size // 1048576, max_bytes // 1048576)
+            if not dry_run:
+                put_away(path, failed_dir, "%08x" % size)
+            continue
         file_hash = hashlib.sha256(raw).hexdigest()
         if db.execute("SELECT 1 FROM files WHERE hash=?", (file_hash,)).fetchone():
             log.info("%s was already processed, skipping", name)

@@ -649,6 +649,18 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(db.execute("SELECT COUNT(*) FROM items").fetchone()[0], 2)
         db.close()
 
+    def test_oversized_file_is_set_aside_and_does_not_block_the_next_one(self):
+        env = self.env(max_file_mb=1)
+        with open(os.path.join(env.inbox, "AHugeItemList.json"), "w") as f:
+            f.write("[" + " " * (2 * 1048576) + "]")
+        env.write("ZItemList.json", {"Items": base_items()})
+        with self.assertLogs("edt-bridge", level="ERROR"):
+            eb.run_once(env.cfg)
+        self.assertTrue(os.path.exists(os.path.join(env.inbox, "failed", "AHugeItemList.json")))
+        db = env.db()
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM items").fetchone()[0], 16)
+        db.close()
+
     def test_file_still_uploading_is_left_alone(self):
         env = self.env(settle_seconds=3600)
         env.ingest()

@@ -14,6 +14,7 @@ Settings are merged one level deep. A top-level key in your file replaces the de
 |---|---|---|---|
 | `inbox` | string | `/srv/edt/inbox` | The folder EDT uploads to. The bridge reads files here and moves them into `completed/` and `failed/` inside it. |
 | `archive_dir` | string | `""` | Where `completed/` and `failed/` go. Empty keeps them inside `inbox`. Set it to a folder the upload account cannot reach, so it cannot read or change processed files. Old folders in the inbox are still cleaned up by `retention_days`. |
+| `max_file_mb` | integer | `500` | A file in the inbox larger than this goes to `failed/` unread, so one huge upload cannot stall the files after it. |
 | `data_dir` | string | `/srv/edt/data` | Holds `edt.db`, `api_audit.log` and a `lock` file. Created readable only by its owner. |
 | `timezone` | string | `America/Toronto` | Edge sends local times with no offset. The bridge adds this zone's offset. Use a name like `America/Toronto`. |
 | `currency` | string | `CAD` | Three-letter code put on every sale event and API sale. |
