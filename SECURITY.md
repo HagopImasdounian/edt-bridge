@@ -42,6 +42,7 @@ The bridge assumes the server is yours, the people who use it are not all equall
 The example SFTP and systemd files in [examples/](examples/) add:
 
 - A password account locked into one folder, with no shell and no forwarding. Add `-P symlink,hardlink` to its `internal-sftp` line so it cannot create links.
+- Set `archive_dir` to a folder the upload account cannot reach, such as `/srv/edt/data/archive`. Otherwise `completed/` and `failed/` sit inside the upload folder, where the account can read, rename or delete them.
 - Key-only SSH for everyone else.
 - Services that run unprivileged, cannot gain privileges and can write only to their own folders.
 

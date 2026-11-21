@@ -13,6 +13,7 @@ Settings are merged one level deep. A top-level key in your file replaces the de
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `inbox` | string | `/srv/edt/inbox` | The folder EDT uploads to. The bridge reads files here and moves them into `completed/` and `failed/` inside it. |
+| `archive_dir` | string | `""` | Where `completed/` and `failed/` go. Empty keeps them inside `inbox`. Set it to a folder the upload account cannot reach, so it cannot read or change processed files. Old folders in the inbox are still cleaned up by `retention_days`. |
 | `data_dir` | string | `/srv/edt/data` | Holds `edt.db`, `api_audit.log` and a `lock` file. Created readable only by its owner. |
 | `timezone` | string | `America/Toronto` | Edge sends local times with no offset. The bridge adds this zone's offset. Use a name like `America/Toronto`. |
 | `currency` | string | `CAD` | Three-letter code put on every sale event and API sale. |
@@ -73,7 +74,7 @@ The Settings page in the web interface edits a small set of keys and saves them 
 | `api.requests_per_minute` | Yes | 1 to 6000 |
 | `api.max_limit` | Yes | 1 to 900 |
 | `gold_rules` | Yes | Up to 200 valid rules |
-| `inbox`, `data_dir` | Server only | |
+| `inbox`, `archive_dir`, `data_dir` | Server only | |
 | `settle_seconds`, `poll_seconds`, `heartbeat_url`, `db_key_env` | Server only | |
 | `destinations` and all their secrets | Server only | |
 | `ui.*` including the password and Access settings | Server only | |

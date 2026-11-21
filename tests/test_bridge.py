@@ -657,6 +657,28 @@ class TestIngest(unittest.TestCase):
         db.close()
         self.assertTrue(os.path.exists(os.path.join(env.inbox, "FullItemList.json")))
 
+    def test_archive_dir_keeps_processed_files_out_of_the_inbox(self):
+        env = self.env()
+        archive = os.path.join(self._tmp.name, "archive")
+        env.cfg["archive_dir"] = archive
+        # a file left in the inbox's own completed/ from before still ages out
+        old_done = os.path.join(env.inbox, "completed")
+        os.makedirs(old_done)
+        stale = os.path.join(old_done, "OldItemList.json")
+        with open(stale, "w") as f:
+            f.write("[]")
+        long_ago = time.time() - 40 * 86400
+        os.utime(stale, (long_ago, long_ago))
+        with open(os.path.join(env.inbox, "BrokenItemList.json"), "w") as f:
+            f.write("{not json")
+        with self.assertLogs("edt-bridge", level="ERROR"):
+            env.ingest()
+        self.assertEqual(sorted(os.listdir(os.path.join(archive, "completed"))),
+                         ["FullCustomerList.json", "FullItemList.json"])
+        self.assertEqual(os.listdir(os.path.join(archive, "failed")), ["BrokenItemList.json"])
+        self.assertFalse(os.path.exists(stale))
+        self.assertEqual([f for f in os.listdir(env.inbox) if f.endswith(".json")], [])
+
     def test_retention_zero_deletes_processed_files(self):
         env = self.env(retention_days=0)
         env.ingest()

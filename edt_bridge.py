@@ -788,13 +788,19 @@ def resku(db, cfg):
 
 def process_inbox(db, cfg, dry_run=False):
     inbox = cfg["inbox"]
-    done_dir, failed_dir = os.path.join(inbox, "completed"), os.path.join(inbox, "failed")
+    # archive_dir keeps processed files out of the upload account's reach. Unset, they stay
+    # in the inbox as before. Folders left in the inbox from before are still cleaned up.
+    archive = cfg.get("archive_dir") or inbox
+    done_dir, failed_dir = os.path.join(archive, "completed"), os.path.join(archive, "failed")
+    kept_dirs = [done_dir, failed_dir]
+    if os.path.abspath(archive) != os.path.abspath(inbox):
+        kept_dirs += [os.path.join(inbox, "completed"), os.path.join(inbox, "failed")]
     # Customers first, so a sale in the same batch can pick up its customer.
     jobs = [("customer", p) for p in sorted(glob.glob(os.path.join(inbox, "*CustomerList.json")))]
     jobs += [("item", p) for p in sorted(glob.glob(os.path.join(inbox, "*ItemList.json")))]
     # Whoever uploads owns the inbox. A link planted there must never steer the bridge
     # into reading, writing or deleting somewhere else on the server.
-    for folder in (done_dir, failed_dir):
+    for folder in kept_dirs:
         if os.path.islink(folder) and not dry_run:
             log.warning("%s was a link, removed it", os.path.basename(folder))
             os.remove(folder)
@@ -863,7 +869,7 @@ def process_inbox(db, cfg, dry_run=False):
                 put_away(path, done_dir, file_hash, doc)
     if not dry_run and cfg["retention_days"] > 0:
         cutoff = time.time() - cfg["retention_days"] * 86400
-        for folder in (done_dir, failed_dir):
+        for folder in kept_dirs:
             for old in glob.glob(os.path.join(folder, "*.json")):
                 if os.path.getmtime(old) < cutoff:
                     os.remove(old)
