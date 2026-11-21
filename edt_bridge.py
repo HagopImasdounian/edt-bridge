@@ -140,6 +140,7 @@ import base64
 import glob
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -919,7 +920,14 @@ def safe_url(url):
     u = urlparse(str(url or ""))
     if u.scheme == "https" and u.hostname:
         return True
-    return u.scheme == "http" and (u.hostname in LOOPBACK or (u.hostname or "").startswith("127."))
+    if u.scheme != "http" or not u.hostname:
+        return False
+    if u.hostname == "localhost":
+        return True
+    try:  # an address, not a name: "127.example.com" is not this machine
+        return ipaddress.ip_address(u.hostname).is_loopback
+    except ValueError:
+        return False
 
 
 def http_post(url, body, headers):

@@ -723,7 +723,8 @@ class TestIngest(unittest.TestCase):
         db.close()
 
     def test_plain_http_destinations_are_refused_except_this_machine(self):
-        for url in ("http://example.com/edt", "ftp://example.com/x", "https:///x", "file:///etc/passwd", ""):
+        for url in ("http://example.com/edt", "ftp://example.com/x", "https:///x", "file:///etc/passwd", "",
+                    "http://127.example.com/x", "http://127.0.0.1.example.com/x", "http:///x"):
             self.assertFalse(eb.safe_url(url), url)
             status, text = eb.http_post(url, "{}", {})
             self.assertEqual(status, 0, url)
