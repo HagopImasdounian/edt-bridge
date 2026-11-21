@@ -536,6 +536,22 @@ class TestIngest(unittest.TestCase):
         # the rest of the record is still there
         self.assertIn("PRIYA.patel@example.com", dict(kept)["FullCustomerList.json"])
 
+    def test_ssn_is_blanked_in_a_file_that_is_not_readable_json(self):
+        env = self.env()
+        with open(os.path.join(env.inbox, "CutCustomerList.json"), "w") as f:
+            f.write('[{"PairValue": {"CustomerKey": "1", "CustomerSSNO": "000-00-0000", '
+                    '"Name": "A"}}, {"PairValue": {"CustomerSSNO" : 123456789, "Name": "B"}}, '
+                    '{"PairValue": {"CustomerSSNO": "000-00-00')
+        with self.assertLogs("edt-bridge", level="ERROR"):
+            eb.run_once(env.cfg)
+        path = os.path.join(env.inbox, "failed", "CutCustomerList.json")
+        with open(path) as f:
+            text = f.read()
+        self.assertNotIn("000-00", text)
+        self.assertNotIn("123456789", text)
+        self.assertIn('"Name": "A"', text)
+        self.assertEqual(os.stat(path).st_mode & 0o077, 0)
+
     def test_views(self):
         env = self.env()
         env.ingest()

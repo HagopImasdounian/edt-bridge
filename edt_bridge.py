@@ -740,14 +740,29 @@ def drop_ssn(obj):
     return obj, 0
 
 
-def put_away(path, folder, file_hash, doc=None):
+SSN_TEXT = re.compile(rb'("(?:' + b"|".join(re.escape(f.encode()) for f in SSN_FIELDS) +
+                      rb')"\s*:\s*)("(?:[^"\\]|\\.)*"?|[^,}\]\s]*)')
+
+
+def put_away(path, folder, file_hash, doc=None, raw=None):
     """Move a file into completed/ or failed/. When the file was read (doc), a copy without
-    social security numbers is kept instead of the original."""
+    social security numbers is kept instead of the original. When it could not be read as
+    JSON (raw), the numbers are blanked in the text instead."""
     os.makedirs(folder, exist_ok=True)
     target = os.path.join(folder, os.path.basename(path))
     if os.path.exists(target):
         base, ext = os.path.splitext(target)
         target = f"{base}.{file_hash[:8]}{ext}"
+    if doc is None and raw is not None:
+        clean, removed = SSN_TEXT.subn(rb"\1null", raw)
+        if removed:
+            stamp = os.stat(path).st_mtime
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(clean)
+            os.utime(target, (stamp, stamp))
+            os.remove(path)
+            return
     if doc is not None:
         try:
             clean, removed = drop_ssn(doc)
@@ -843,7 +858,7 @@ def process_inbox(db, cfg, dry_run=False):
                     seen = json.loads(raw.decode("utf-8-sig"))
                 except (ValueError, UnicodeDecodeError, RecursionError):
                     seen = None
-                put_away(path, done_dir, file_hash, seen)
+                put_away(path, done_dir, file_hash, seen, raw=raw)
             continue
         try:
             doc = json.loads(raw.decode("utf-8-sig"))
@@ -860,7 +875,7 @@ def process_inbox(db, cfg, dry_run=False):
             log.error("%s is not readable JSON (%s), moved to failed/", name,
                       e if isinstance(e, ValueError) else type(e).__name__)
             if not dry_run:
-                put_away(path, failed_dir, file_hash)
+                put_away(path, failed_dir, file_hash, raw=raw)
             continue
         handler = process_customers if kind == "customer" else process_items
         try:

@@ -129,7 +129,7 @@ The file is readable by the bridge user only. It rotates at 5 MB and keeps five 
 | Delivered events in the database's outbox | Older than `retention_days`, or one day if that is smaller |
 | Other records in the database (pieces, customers, sales, history, failed deliveries) | Never |
 | `api_audit.log` | Rotated at 5 MB, five old files kept |
-| Social security numbers | Never stored. Dropped as a file is read, and taken out of the copies kept in `completed/` and `failed/`. A file that is not valid JSON is kept as uploaded. |
+| Social security numbers | Never stored. Dropped as a file is read, and taken out of the copies kept in `completed/` and `failed/`. In a file that is not valid JSON they are blanked in the text. A file over `max_file_mb` is kept as uploaded. |
 
 Points to know:
 
