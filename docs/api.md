@@ -136,11 +136,17 @@ One record: `{"data": {...}, "layer": "silver"}`. Issues: `{"total": 2, "counts"
   "customer": {"key": "001-1001", "first_name": "Mary", "last_name": "McDonald",
                "email": "mary.mcdonald@example.com", "phone": "+14165550100"},
   "items": [{"item_key": "001-I003", "sku": "RG-1", "name": "Example Ring",
-             "price": 450.0, "serial_number": null, "category": "Rings", "vendor": null}],
+             "price": 450.0, "tax": 58.5, "retail_price": 500.0, "discount": 50.0,
+             "serial_number": null, "category": "Rings", "vendor": null,
+             "vendor_style_code": "RG-1", "style": null, "barcode": null, "stock_no": null,
+             "metal_type": "18K", "metal_color": "Yellow", "size": "7", "length": null,
+             "image": "001-I003.jpg", "store_id": 1}],
   "updated_at": "2026-11-10T22:52:02+00:00",
   "issues": []
 }
 ```
+
+Each entry in `items` is the piece itself and what happened to it in this sale: `price` is what it sold for, `tax` its tax, `retail_price` the ticket price and `discount` the difference (`null` when Edge has no retail price). You do not need a second call to `/v1/inventory` to know what was sold.
 
 `total` is before tax. `type` is `layaway` if any piece is on layaway. `status` is `cancelled` when every piece has left the sale.
 

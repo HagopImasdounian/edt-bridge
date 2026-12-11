@@ -180,6 +180,7 @@ The bridge POSTs JSON with `Content-Type: application/json` and `User-Agent: edt
 
 - `id` is the bridge's own queue number. Use it to spot repeats.
 - `total` is the sum of piece prices before tax. `tax` is separate.
+- Each piece in a sale's `items` also carries `tax`, `retail_price`, `discount`, `vendor_style_code`, `style`, `barcode`, `stock_no`, `metal_type`, `metal_color`, `size`, `length`, `image` and `store_id`. The example above shows the short form.
 - `type` is `layaway` if any piece is on layaway.
 - `item` events carry `item_key`, `state`, `status`, `sku`, `store_id`, `stock_no`, `name`, `style`, `category`, `vendor`, `vendor_style_code`, `barcode`, `serial_number`, `retail_price`, `current_price`, `special_price`, `metal_type`, `metal_color`, `size`, `length`, `image`, `location`, `sale_key` and `date_entered`.
 - `customer` events carry `customer_key`, `first_name`, `last_name`, `company`, `emails`, `phones`, `addresses`, `inactive`, `store_id` and `date_entered`.

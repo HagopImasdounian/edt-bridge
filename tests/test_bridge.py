@@ -78,7 +78,7 @@ def base_items():
         item("001-I008", S, "MX-400", vendor="Marq", serial="dup-777", retail=None, current=None),       # no price
         item("001-I009", S, "MX-400", vendor="Marq", serial="DUP-777", retail=50, current=50),           # same serial
         item("001-I010", S, "OM-100", status="S", retail=1200, current=1200,
-             sale=dict(s0, price=1000, tax=130)),
+             sale=dict(s0, price=1000, tax=130), ItemMetalWeight=3.5),
         item("001-I011", S, "OM-200", status="S", retail=600, current=600,
              sale=dict(s0, price=500, tax=65)),
         item("001-I012", S, "IW-300", vendor="IWC", status="S",
@@ -485,6 +485,102 @@ class TestIngest(unittest.TestCase):
         self.assertEqual([r[0] for r in db.execute("SELECT item_key FROM unreferenced")], ["001-I007"])
         db.close()
 
+    def test_sale_items_carry_the_piece_and_what_it_sold_for(self):
+        env = self.env()
+        env.ingest()
+        db = env.db()
+        sale = json.loads(db.execute("SELECT payload FROM sales WHERE sale_key='001-S5000'").fetchone()[0])
+        i = {x["item_key"]: x for x in sale["items"]}["001-I010"]
+        self.assertEqual((i["price"], i["tax"], i["retail_price"], i["discount"]), (1000.0, 130.0, 1200.0, 200.0))
+        self.assertEqual((i["sku"], i["vendor_style_code"], i["vendor"], i["store_id"]),
+                         ("OM-100", "OM-100", "Omega", 1))
+        for field in ("style", "barcode", "stock_no", "metal_type", "metal_color", "size", "length", "image"):
+            self.assertIn(field, i)
+        db.close()
+
+    def test_sale_with_an_unusable_retail_price_still_stores_valid_json(self):
+        env = self.env()
+        sale = {"key": "001-S7000", "date": "2026-11-05T10:00:00", "price": 900, "tax": 117}
+        env.ingest(items=[item("001-I900", "ItemVendStyleCode", "ZZ-1", status="S", retail="NaN", sale=sale)])
+        db = env.db()
+        raw = db.execute("SELECT payload FROM sales WHERE sale_key='001-S7000'").fetchone()[0]
+        self.assertNotIn("NaN", raw)
+        self.assertNotIn("Infinity", raw)
+        i = json.loads(raw)["items"][0]
+        self.assertEqual((i["price"], i["tax"], i["retail_price"], i["discount"]), (900.0, 117.0, None, None))
+        self.assertEqual(db.execute("SELECT json_extract(payload, '$.total') FROM sales").fetchone()[0], 900.0)
+        db.close()
+
+    def test_filling_in_old_sales_never_drops_a_line_or_changes_a_total(self):
+        env = self.env()
+        env.ingest()
+        db = env.db()
+        old = json.loads(db.execute("SELECT payload FROM sales WHERE sale_key='001-S5000'").fetchone()[0])
+        for i in old["items"]:
+            for field in ("tax", "retail_price", "discount", "image", "style"):
+                i.pop(field)
+        db.execute("UPDATE sales SET payload=?, digest='old' WHERE sale_key='001-S5000'", (json.dumps(old),))
+        # since the sale was stored, one of its two pieces moved to another sale at another price
+        db.execute("UPDATE items SET sale_key='001-S9999', data=json_set(data, '$.ItemSaleKey', '001-S9999', "
+                   "'$.ItemSalePrice', 1, '$.ItemSaleTax', 0.13) WHERE item_key='001-I010'")
+        db.execute("DELETE FROM meta WHERE key='sale_shape'")
+        db.commit()
+        eb.reshape_sales(db, env.cfg)
+        sale = json.loads(db.execute("SELECT payload FROM sales WHERE sale_key='001-S5000'").fetchone()[0])
+        lines = {i["item_key"]: i for i in sale["items"]}
+        self.assertEqual(sorted(lines), ["001-I010", "001-I011"])
+        self.assertEqual((sale["total"], sale["tax"]), (1500.0, 195.0))
+        moved, stayed = lines["001-I010"], lines["001-I011"]
+        self.assertEqual((moved["price"], moved["tax"], moved["retail_price"], moved["discount"]),
+                         (1000.0, None, 1200.0, 200.0))
+        self.assertEqual((stayed["price"], stayed["tax"], stayed["discount"]), (500.0, 65.0, 100.0))
+        db.close()
+
+    def test_amounts_too_large_or_not_finite_never_reach_stored_json(self):
+        self.assertIsNone(eb.to_number(10 ** 400))
+        self.assertIsNone(eb.discount_of(1e308, -1e308))
+        self.assertIsNone(eb.discount_of(None, 5))
+        with self.assertRaises(ValueError):
+            eb.sale_amount(10 ** 400)
+
+    def test_sku_common_looks_at_every_field_of_every_piece(self):
+        v = lambda name: [{"Key": "V", "PairValue": {"VendorName": name}}]
+        common, differs = eb.sku_common([
+            {"ItemStyle": "A", "Vendors": v("Omega")},
+            {"ItemStyle": "A", "ItemMetalWeight": 3.5, "Vendors": v("Omgea")}])
+        self.assertEqual(common, [["Style", "A"]])
+        self.assertEqual(differs, ["Vendor", "Metal weight"])
+        self.assertEqual(eb.sku_common([]), ([], []))
+
+    def test_old_stored_sales_are_rebuilt_once_and_not_sent_again(self):
+        env = self.env(destinations=[{"name": "hook", "url": "http://127.0.0.1:9/x"}])
+        env.ingest()
+        db = env.db()
+        queued = db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+        old = json.loads(db.execute("SELECT payload FROM sales WHERE sale_key='001-S5000'").fetchone()[0])
+        for i in old["items"]:  # the shape a sale had before this version
+            for field in ("tax", "retail_price", "discount", "image"):
+                i.pop(field)
+        db.execute("UPDATE sales SET payload=?, digest='old' WHERE sale_key='001-S5000'", (json.dumps(old),))
+        db.execute("DELETE FROM meta WHERE key='sale_shape'")
+        db.commit()
+        eb.reshape_sales(db, env.cfg)
+        sale = json.loads(db.execute("SELECT payload FROM sales WHERE sale_key='001-S5000'").fetchone()[0])
+        self.assertEqual(sale["items"][0]["discount"], 200.0)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], queued)
+        self.assertEqual(db.execute("SELECT value FROM meta WHERE key='sale_shape'").fetchone()[0], eb.SALE_SHAPE)
+        # a piece whose amount is not a number does not stop the pass or change what the sale says
+        db.execute("UPDATE items SET data=json_set(data, '$.ItemSalePrice', 'NaN') WHERE item_key='001-I012'")
+        db.execute("DELETE FROM meta WHERE key='sale_shape'")
+        db.commit()
+        eb.reshape_sales(db, env.cfg)
+        s1 = json.loads(db.execute("SELECT payload FROM sales WHERE sale_key='001-S5001'").fetchone()[0])
+        self.assertEqual((s1["total"], s1["items"][0]["price"]), (8000.0, 8000.0))
+        self.assertEqual(db.execute("SELECT value FROM meta WHERE key='sale_shape'").fetchone()[0], eb.SALE_SHAPE)
+        eb.emit_sale(db, env.cfg, "001-S5000")  # unchanged in Edge: still nothing new to send
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], queued)
+        db.close()
+
     def test_sales_are_grouped_and_customer_attached(self):
         env = self.env()
         env.ingest()
@@ -617,6 +713,8 @@ class TestIngest(unittest.TestCase):
             ("ACustomerList.json", json.dumps([{"PairValue": {"CustomerKey": "9", "Emails": 5}}])),
             ("AItemList.json", json.dumps([{"PairValue": {
                 "ItemKey": "9", "ItemStatus": "S", "ItemSaleKey": "S1", "ItemSalePrice": "abc"}}])),
+            ("AItemList.json", json.dumps([{"PairValue": {
+                "ItemKey": "9", "ItemStatus": "S", "ItemSaleKey": "S1", "ItemSalePrice": 5, "ItemSaleTax": "inf"}}])),
             ("AItemList.json", "[" * 100000 + "]" * 100000),
         ]
         for n, (name, text) in enumerate(bad_files):
@@ -1548,6 +1646,37 @@ class TestWebUi(unittest.TestCase):
         self.assertEqual(c["customer"]["customer_key"], "001-1004")
         self.assertEqual(len(c["sales"]), 1)
         self.assertEqual(self.get("/api/customer?key=nope")[0], 404)
+
+    def test_piece_list_is_one_row_per_piece(self):
+        every = self.get("/api/piece_list?stock=all")[1]
+        self.assertEqual(every["total"], 15)                       # 16 pieces, one removed
+        self.assertEqual(self.get("/api/piece_list?stock=in")[1]["total"], 9)
+        found = self.get("/api/piece_list?stock=all&q=om1002")[1]["rows"]
+        self.assertEqual([r["item_key"] for r in found], ["001-I002"])
+
+    def test_piece_shows_everything_edge_holds(self):
+        d = self.get("/api/piece?key=001-I010")[1]
+        self.assertEqual((d["piece"]["sku"], d["piece"]["state"], d["sku_source"]), ("OM-100", "sold", "ItemVendStyleCode"))
+        self.assertEqual(d["sale"]["sale_key"], "001-S5000")
+        self.assertEqual(d["siblings"], 5)
+        extra = dict(d["extra"])
+        self.assertEqual(extra["Metal weight"], 3.5)               # a field the page has no named row for
+        self.assertNotIn("Desc", extra)                            # named rows are not repeated
+        self.assertNotIn("Sale price", extra)                      # shown under the sale instead
+        self.assertIsNone(self.get("/api/piece?key=001-I001")[1]["sale"])
+        self.assertEqual(self.get("/api/piece?key=nope")[0], 404)
+
+    def test_sku_shows_what_its_pieces_share(self):
+        d = self.get("/api/sku?sku=OM-100")[1]
+        self.assertEqual((d["sku"]["sku"], d["counted"]), ("OM-100", 5))
+        common = dict(d["common"])
+        self.assertEqual((common["Vendor"], common["Category name"], common["Vend style code"]),
+                         ("Omega", "Watches", "OM-100"))
+        self.assertNotIn("Serial number", common)
+        for label in ("Key", "Serial number", "Retail price", "Store id", "Status"):
+            self.assertIn(label, d["differs"])
+        self.assertEqual(self.get("/api/sku?sku=nope")[0], 404)
+        self.assertEqual(self.get("/api/sku")[0], 404)
 
     def test_unknown_paths(self):
         self.assertEqual(self.get("/api/nope")[0], 404)
