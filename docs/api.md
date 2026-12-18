@@ -39,11 +39,40 @@ All paths start with `/v1`. Every endpoint takes `layer=bronze|silver|gold`. Unk
 | `GET /v1/inventory/{sku}` | `inventory` | One SKU with every piece under it |
 | `GET /v1/sales` | `sales` | Sales and layaways with their pieces |
 | `GET /v1/sales/{sale_key}` | `sales` | One sale |
+| `GET /v1/transactions` | `sales` | Every transaction Edge sent, with all its lines |
+| `GET /v1/transactions/{sale_key}` | `sales` | One transaction |
+| `GET /v1/reports/sales` | `sales` | Sales figures for a date range |
 | `GET /v1/customers` | `customers` | Customers |
 | `GET /v1/customers/{customer_key}` | `customers` | One customer, with their sales if the key also holds `sales` |
 | `GET /v1/issues` | any | Problems found in the feed, with counts |
 
 `last_file` in `ping` is when the bridge last processed an Edge file. Use it to check the feed is alive.
+
+### Transactions and sales reports
+
+These need Edge Data Transfer to send transactions (Upload Transactions in its settings). Until it does, both answer with no data.
+
+`GET /v1/transactions` takes `since` and `until` (`YYYY-MM-DD`), `store`, `kind`, `customer_key`, `updated_since`, `limit` and `cursor`. Each transaction has its `lines`, in the order Edge sent them:
+
+| Field | Meaning |
+|---|---|
+| `line_type` | Edge's own words, like `Item Sold`, `Repair Pickup` or `Voided: Item Sold` |
+| `kind` | `sale`, `layaway`, `special_order`, `custom`, `return`, `trade`, `repair`, `appraisal`, `gift_certificate`, `shipping`, `charge` or `other` |
+| `voided` | `true` when Edge voided the line. Voided lines never count in totals. |
+| `item_key` | The piece key as the transaction export sends it |
+| `piece_key` | The piece in `/v1/inventory?group=piece` it was matched to, or `null` |
+| `amount` | Before tax. Returns are negative. |
+| `associate_id` | Who rang it up, as a number. Names are shown only in the web interface. |
+
+`net` on a transaction is its pieces less returns. `total` is every line that was not voided.
+
+`GET /v1/reports/sales` takes `since`, `until` (default: the 30 days up to the newest transaction) and `store`. It returns `totals` and `last_year` (net sales, gross, sales, pieces, returns, average sale), `periods` (by day for up to 92 days, else by month), `by_store`, `by_staff`, `by_brand`, `by_category`, `top`, `services` and `brand_coverage`, the share of sales linked to a piece the bridge holds.
+
+How the figures are counted:
+
+- Net sales: pieces sold, layaway, special order and custom pickups, less returns. Before tax.
+- A sale is a transaction with at least one piece in it. The average sale is what those pieces came to, before returns, divided by the number of sales.
+- Brand and category come from the matched piece. Edge's transaction export can key a piece differently from its item export, so a line is matched by piece key, then by Edge's replacement key, then within the same sale by price. A return takes the piece of the line it returns.
 
 ### Parameters
 

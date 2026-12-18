@@ -6,6 +6,12 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Added
 
+- Transactions. The bridge now reads the `*Transaction.json` files Edge Data Transfer sends when Upload Transactions is on, full and incremental: every line of every sale, including returns, voids, layaway and special order pickups, repairs, gift certificates, trade-ins, shipping and other charges, with the staff member who rang it up. A sale's lines in a new file replace the stored ones. Transactions are stored only: they send nothing to destinations, which still hear about sales from the item files.
+- Each transaction line is matched to the piece the bridge holds, so reports can show its brand and category.
+- Web interface: a Reports page with net sales, number of sales, average sale, pieces sold and returns for any date range and store, compared with the year before; a chart of net sales by day or month; and tables by store, staff, brand and category, top sellers, and services. The Sales page lists every transaction with its lines. Customer and piece pages show their transactions, and customer totals come from them.
+- Data API: `/v1/transactions`, `/v1/transactions/{sale_key}` and `/v1/reports/sales`, under the `sales` scope. Staff are given by number, not name.
+- New `store_names` setting for the Reports and Sales pages.
+
 - A sale now carries each piece in full, not only its key and name: sale price, tax, retail price, discount, vendor style code, style, barcode, stock number, metal, size, length, image and store. This applies to `sale` events and to `/v1/sales`. Sales already stored get the new details once on the first run, keep their own lines and totals, and are not sent to destinations again.
 - Web interface: the inventory can be listed by SKU or by piece. A piece opens to its own page with every field Edge holds on it and its sale. A SKU opens to a page showing what all its pieces share and which fields differ between them.
 - Optional database encryption. Set `db_key_env` and the database file is AES-256 encrypted with SQLCipher (`pip install sqlcipher3-binary`, the one optional package). `encrypt` converts an existing database. The bridge refuses to start unencrypted when a key is configured.

@@ -937,7 +937,7 @@ class TestApiLocal(ApiTestCase):
     def test_index_describes_api(self):
         body = self.ok("/v1", "invonly")
         self.assertTrue(body["read_only"])
-        self.assertEqual(len(body["endpoints"]), 9)
+        self.assertEqual(len(body["endpoints"]), 12)
         self.assertEqual(body["your_scopes"], ["inventory"])
         self.assertIn("0 set", body["layers"]["gold"])
         self.assertEqual(body["layers"]["default"], "silver")
@@ -2102,3 +2102,206 @@ class TestEncryptedDatabase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---- Transactions (*Transaction.json)
+
+def tx(sale, kind, amount, item="", date="2026-11-05T10:00:00", staff=0, name="", cust="001-1004", ref="", desc=None):
+    return {"SaleKey": sale, "LineType": kind, "Amount": amount, "ItemKey": item, "SaleDate": date,
+            "AssociateID": staff, "AssociateName": name, "CustomerKey": cust, "ReferenceNo": ref,
+            "Description": desc if desc is not None else f"Fake line {kind}"}
+
+
+def base_transactions():
+    return [
+        # the piece key differs from the item file's: linked by sale and price
+        tx("001-S5000", "Item Sold", 1000, item="001-T-0010", staff=7, name="Fake Staff"),
+        tx("001-S5000", "Item Sold", 500, item="001-I011", staff=7, name="Fake Staff"),
+        # linked through the item's replacement key
+        tx("001-S5001", "Item Sold", 8000, item="001-NEW-12", date="2026-11-06T11:00:00", cust="001-1001"),
+        tx("001-S5004", "Item Returned", -500, item="001-I011", date="2026-11-09T12:00:00"),
+        tx("001-S5005", "Voided: Item Sold", 9999, item="001-I001", date="2026-11-09T13:00:00"),
+        tx("001-S5006", "Layaway Pickup", 300, item="001-I013", date="2026-11-10T09:00:00", cust="001-1002"),
+        tx("002-S6000", "Gift Certificate Purchase", 250, date="2026-11-11T09:00:00", ref="002-00001-01"),
+        tx("002-S6000", "Misc Charge: Unknown", 10, date="2026-11-11T09:00:00"),
+        tx("002-S6000", "Shipping Charge", 25, date="2026-11-11T09:00:00"),
+        # a year before, at another store
+        tx("003-S7000", "Item Sold", 2000, item="003-X-1", date="2025-11-05T10:00:00", staff=8, name="Other Staff"),
+        tx("003-S7000", "Repair Pickup", 150, date="2025-11-05T10:00:00", ref="003-00001-01"),
+    ]
+
+
+class TestTransactions(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.env = Env(self._tmp.name, store_names={"1": "Fake Mall", "3": "Fake Street"})
+        items = base_items()
+        for i in items:
+            if i["Key"] == "001-I012":
+                i["PairValue"]["ItemNewItKey"] = "001-NEW-12"
+        self.env.write("FullCustomerList.json", base_customers())
+        self.env.write("FullItemList.json", {"Items": items})
+        self.env.write("1-FullTransaction.json", {"TransactionLines": base_transactions()})
+        self.assertTrue(eb.run_once(self.env.cfg))
+
+    def report(self, **kw):
+        db = self.env.ro_db()
+        try:
+            return eb.sales_report(db, self.env.cfg, **kw)
+        finally:
+            db.close()
+
+    def test_lines_are_stored_and_classified(self):
+        db = self.env.db()
+        one = lambda sql: db.execute(sql).fetchone()[0]
+        self.assertEqual(one("SELECT COUNT(*) FROM transactions"), 7)
+        self.assertEqual(one("SELECT COUNT(*) FROM transaction_lines"), 11)
+        kinds = dict(db.execute("SELECT line_type, kind FROM transaction_lines WHERE sale_key='002-S6000'").fetchall())
+        self.assertEqual(kinds, {"Gift Certificate Purchase": "gift_certificate", "Misc Charge: Unknown": "charge",
+                                 "Shipping Charge": "shipping"})
+        v = db.execute("SELECT kind, voided FROM transaction_lines WHERE sale_key='001-S5005'").fetchone()
+        self.assertEqual(tuple(v), ("sale", 1))
+        self.assertEqual(one("SELECT store_id FROM transactions WHERE sale_key='003-S7000'"), "3")
+        self.assertEqual(one("SELECT day FROM transactions WHERE sale_key='001-S5001'"), "2026-11-06")
+        self.assertEqual(sorted(os.listdir(os.path.join(self.env.inbox, "completed"))),
+                         ["1-FullTransaction.json", "FullCustomerList.json", "FullItemList.json"])
+        db.close()
+
+    def test_pieces_are_linked_three_ways(self):
+        db = self.env.db()
+        link = dict(db.execute("SELECT sale_key || ':' || line_no, piece_key FROM transaction_lines").fetchall())
+        self.assertEqual(link["001-S5000:0"], "001-I010")    # same sale, same price
+        self.assertEqual(link["001-S5000:1"], "001-I011")    # same key
+        self.assertEqual(link["001-S5001:0"], "001-I012")    # replacement key
+        self.assertEqual(link["001-S5006:0"], "001-I013")
+        self.assertIsNone(link["003-S7000:0"])              # a piece the bridge never saw
+        self.assertEqual(link["001-S5004:0"], "001-I011")    # the return, through the line it returns
+        db.close()
+
+    def test_transactions_send_nothing(self):
+        db = self.env.db()
+        before = db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+        db.close()
+        lines = base_transactions() + [tx("001-S9000", "Item Sold", 75, date="2026-11-12T10:00:00")]
+        self.env.write("2-Transaction.json", {"TransactionLines": lines})
+        eb.run_once(self.env.cfg)
+        db = self.env.db()
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], before)
+        db.close()
+
+    def test_a_resent_sale_replaces_its_lines(self):
+        self.env.write("2-Transaction.json", {"TransactionLines": [
+            tx("001-S5000", "Item Sold", 1000, item="001-T-0010", staff=7, name="Fake Staff")]})
+        eb.run_once(self.env.cfg)
+        db = self.env.db()
+        rows = db.execute("SELECT amount FROM transaction_lines WHERE sale_key='001-S5000'").fetchall()
+        self.assertEqual([r[0] for r in rows], [1000])
+        self.assertEqual(db.execute("SELECT lines FROM transactions WHERE sale_key='001-S5000'").fetchone()[0], 1)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM transactions").fetchone()[0], 7)   # others untouched
+        db.close()
+
+    def test_a_bad_line_sets_the_file_aside(self):
+        self.env.write("2-Transaction.json", {"TransactionLines": [
+            tx("001-S9001", "Item Sold", "NaN"), tx("001-S9002", "Item Sold", 5)]})
+        eb.run_once(self.env.cfg)
+        db = self.env.db()
+        self.assertIsNone(db.execute("SELECT 1 FROM transactions WHERE sale_key IN ('001-S9001','001-S9002')").fetchone())
+        db.close()
+        self.assertIn("2-Transaction.json", os.listdir(os.path.join(self.env.inbox, "failed")))
+
+    def test_report_totals(self):
+        r = self.report(frm="2026-11-01", to="2026-11-30")
+        t = r["totals"]
+        self.assertEqual((t["net"], t["gross"], t["sales"], t["pieces"]), (9300, 9800, 3, 4))
+        self.assertEqual((t["returns"], t["returned"]), (1, -500))
+        self.assertEqual(t["average_sale"], 3266.67)
+        self.assertEqual(r["voided_lines"], 1)
+        self.assertEqual((r["last_year"]["gross"], r["last_year"]["sales"]), (2000, 1))
+        self.assertEqual(r["grain"], "day")
+        self.assertEqual(len(r["periods"]), 30)
+        self.assertEqual({p["period"]: p["net"] for p in r["periods"]}["2026-11-05"], 1500)
+        self.assertEqual({s["kind"]: s["amount"] for s in r["services"]},
+                         {"gift_certificate": 250, "shipping": 25, "charge": 10})
+
+    def test_report_breakdowns(self):
+        r = self.report(frm="2026-11-01", to="2026-11-30")
+        self.assertEqual([(s["store_id"], s["name"], s["net"]) for s in r["by_store"]], [("1", "Fake Mall", 9300)])
+        staff = {s["associate_id"]: s for s in r["by_staff"]}
+        self.assertEqual((staff["7"]["name"], staff["7"]["net"], staff["7"]["sales"]), ("Fake Staff", 1500, 1))
+        self.assertEqual(staff[""]["net"], 7800)
+        brands = {b["label"]: b["net"] for b in r["by_brand"]}
+        self.assertEqual(brands, {"IWC": 8000, "Omega": 1000, "Marq": 300})
+        self.assertEqual(r["brand_coverage"], 1.0)
+        self.assertEqual(r["top"][0]["label"], "IW-300")
+        self.assertEqual([s["store_id"] for s in r["stores"]], ["1", "2", "3"])
+
+    def test_report_one_store_months_and_defaults(self):
+        r = self.report(frm="2025-01-01", to="2026-11-30", store="3")
+        self.assertEqual(r["grain"], "month")
+        self.assertEqual(len(r["periods"]), 23)
+        self.assertEqual(r["totals"]["net"], 2000)
+        d = self.report()
+        self.assertEqual((d["from"], d["to"]), ("2026-10-13", "2026-11-11"))
+        with self.assertRaises(ValueError):
+            self.report(frm="11/01/2026")
+
+    def test_ui_lists_searches_and_customer(self):
+        db = self.env.ro_db()
+        try:
+            res = eb.ui_query(db, self.env.cfg, "transactions", {"q": "Fake Staff"})
+            self.assertEqual([r["sale_key"] for r in res["rows"]], ["001-S5000"])
+            self.assertEqual(res["rows"][0]["lines"][0]["associate_name"], "Fake Staff")
+            res = eb.ui_query(db, self.env.cfg, "transactions", {"kind": "repair"})
+            self.assertEqual([r["sale_key"] for r in res["rows"]], ["003-S7000"])
+            res = eb.ui_query(db, self.env.cfg, "transactions", {"from": "2026-11-09", "to": "2026-11-09"})
+            self.assertEqual(sorted(r["sale_key"] for r in res["rows"]), ["001-S5004", "001-S5005"])
+            one = eb.ui_query(db, self.env.cfg, "transaction", {"key": "001-S5005"})
+            self.assertEqual((one["net"], one["kinds"]), (0, []))
+            c = eb.ui_query(db, self.env.cfg, "customer", {"key": "001-1001"})
+            self.assertEqual([t["sale_key"] for t in c["transactions"]], ["001-S5001"])
+            row = {r["customer_key"]: r for r in eb.ui_query(db, self.env.cfg, "customers", {})["rows"]}["001-1004"]
+            self.assertEqual((row["sales"], row["total_spent"]), (2, 3000))   # 1500 less a 500 return, plus 2000 a year before
+            piece = eb.ui_query(db, self.env.cfg, "piece", {"key": "001-I011"})
+            self.assertEqual([l["line_type"] for l in piece["transactions"]], ["Item Sold", "Item Returned"])
+            self.assertEqual(eb.ui_query(db, self.env.cfg, "summary", {})["transactions"], 7)
+        finally:
+            db.close()
+
+    def test_api_needs_sales_scope_and_leaves_staff_names_out(self):
+        db = self.env.ro_db()
+        try:
+            status, _ = eb.api_query(db, self.env.cfg, {"inventory"}, ["transactions"], "", 500)
+            self.assertEqual(status, 403)
+            status, _ = eb.api_query(db, self.env.cfg, {"inventory"}, ["reports", "sales"], "", 500)
+            self.assertEqual(status, 403)
+            status, body = eb.api_query(db, self.env.cfg, {"sales"}, ["transactions"], "since=2026-11-01&limit=2", 500)
+            self.assertEqual(status, 200)
+            self.assertEqual(len(body["data"]), 2)
+            self.assertIsNotNone(body["next_cursor"])
+            self.assertNotIn("Fake Staff", json.dumps(body))
+            status, body = eb.api_query(db, self.env.cfg, {"sales"}, ["transactions", "001-S5000"], "", 500)
+            self.assertEqual((status, body["data"]["lines"][0]["associate_id"]), (200, "7"))
+            self.assertNotIn("associate_name", body["data"]["lines"][0])
+            status, body = eb.api_query(db, self.env.cfg, {"sales"}, ["reports", "sales"],
+                                        "since=2026-11-01&until=2026-11-30", 500)
+            self.assertEqual((status, body["data"]["totals"]["net"]), (200, 9300))
+            self.assertNotIn("Fake Staff", json.dumps(body))
+            with self.assertRaises(eb.BadRequest):
+                eb.api_query(db, self.env.cfg, {"sales"}, ["reports", "sales"], "since=nope", 500)
+            with self.assertRaises(eb.BadRequest):
+                eb.api_query(db, self.env.cfg, {"sales"}, ["transactions"], "kind=bogus", 500)
+        finally:
+            db.close()
+
+    def test_no_transactions_yet(self):
+        env = Env(os.path.join(self._tmp.name, "empty"))
+        env.ingest()
+        db = env.ro_db()
+        try:
+            self.assertEqual(eb.sales_report(db, env.cfg), {"available": False})
+            self.assertEqual(eb.ui_query(db, env.cfg, "transactions", {})["rows"], [])
+            status, body = eb.api_query(db, env.cfg, {"sales"}, ["transactions"], "", 500)
+            self.assertEqual((status, body["data"]), (200, []))
+        finally:
+            db.close()

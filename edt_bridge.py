@@ -7,7 +7,7 @@ One file, Python 3.9+, no packages to install.
 
 What it does
   1. Watches a folder for the JSON files EDT uploads
-     (*ItemList.json and *CustomerList.json, full or incremental).
+     (*ItemList.json, *CustomerList.json and *Transaction.json, full or incremental).
   2. Keeps a small local database (SQLite) of items, customers and sales,
      so it knows what actually changed since the last file.
   3. Turns the changes into four kinds of event:
@@ -49,6 +49,9 @@ Data API: `api` answers read-only JSON on http://127.0.0.1:8788 for other system
   GET /v1/inventory?group=piece     one row per physical piece (serialized)
   GET /v1/inventory/<sku>           one SKU with every piece under it
   GET /v1/sales, /v1/sales/<key>    sales and layaways, with their pieces
+  GET /v1/transactions, /v1/transactions/<key>
+                                    every line Edge rang up: pieces, returns, services
+  GET /v1/reports/sales             net sales, average sale, by day, store, staff, brand
   GET /v1/customers, /v1/customers/<key>
   GET /v1/issues                    every problem found in the feed, with counts
   GET /v1/ping                      checks a key; returns its scopes
@@ -253,6 +256,21 @@ CREATE TABLE IF NOT EXISTS changes (
     id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, item_key TEXT, field TEXT,
     old TEXT, new TEXT);
 CREATE INDEX IF NOT EXISTS changes_item ON changes(item_key);
+CREATE TABLE IF NOT EXISTS transactions (
+    sale_key TEXT PRIMARY KEY, sale_date TEXT, day TEXT, store_id TEXT, customer_key TEXT,
+    lines INTEGER, digest TEXT, updated_at TEXT);
+CREATE INDEX IF NOT EXISTS transactions_day ON transactions(day);
+CREATE INDEX IF NOT EXISTS transactions_customer ON transactions(customer_key);
+CREATE TABLE IF NOT EXISTS transaction_lines (
+    sale_key TEXT, line_no INTEGER, line_type TEXT, kind TEXT, voided INTEGER, item_key TEXT,
+    piece_key TEXT, amount REAL, description TEXT, reference_no TEXT, associate_id TEXT,
+    associate_name TEXT, day TEXT, store_id TEXT, customer_key TEXT,
+    PRIMARY KEY (sale_key, line_no));
+CREATE INDEX IF NOT EXISTS transaction_lines_day ON transaction_lines(day, kind);
+CREATE INDEX IF NOT EXISTS transaction_lines_piece ON transaction_lines(piece_key);
+CREATE INDEX IF NOT EXISTS transaction_lines_item ON transaction_lines(item_key);
+CREATE INDEX IF NOT EXISTS transaction_lines_customer ON transaction_lines(customer_key);
+CREATE INDEX IF NOT EXISTS transaction_lines_staff ON transaction_lines(associate_id, day);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS api_keys (
     id TEXT PRIMARY KEY, name TEXT, hash TEXT, scopes TEXT, created_at TEXT,
@@ -735,6 +753,7 @@ def process_items(db, cfg, records):
         emit_sale(db, cfg, sale_key)
     for sku in sorted(skus):
         emit_stock(db, cfg, sku)
+    link_transactions(db, sale_keys)
     return changed
 
 
@@ -885,6 +904,170 @@ def reshape_sales(db, cfg):
         log.info("sale details changed with this version: %d stored sales filled in, none re-sent", n)
 
 
+# --------------------------------------------------------------------------
+# Transactions (*Transaction.json): every line Edge rings up, pieces and services
+# --------------------------------------------------------------------------
+
+# Edge line types, with "Voided: " in front when the line was voided.
+TX_KINDS = {
+    "Item Sold": "sale", "Layaway Pickup": "layaway", "Special Order Pickup": "special_order",
+    "Custom Pickup": "custom", "Item Returned": "return", "Trade": "trade",
+    "Repair Pickup": "repair", "Repair Pickup Quick": "repair", "Appraisal Pickup": "appraisal",
+    "Gift Certificate Purchase": "gift_certificate", "Shipping Charge": "shipping",
+    "Misc Charge: Shipping": "shipping",
+}
+PIECE_KINDS = ("sale", "layaway", "special_order", "custom")  # a piece leaves the store
+MERCH_KINDS = PIECE_KINDS + ("return",)                         # net merchandise sales
+SQL_PIECE = "('" + "','".join(PIECE_KINDS) + "')"
+SQL_MERCH = "('" + "','".join(MERCH_KINDS) + "')"
+TX_LINE_COLS = ("sale_key", "line_no", "line_type", "kind", "voided", "item_key", "piece_key", "amount",
+                "description", "reference_no", "associate_id", "associate_name", "day", "store_id",
+                "customer_key")
+
+
+def tx_kind(line_type):
+    """(kind, voided) for an Edge line type such as 'Item Sold' or 'Voided: Item Sold'."""
+    text = str(line_type or "").strip()
+    voided = text.startswith("Voided:")
+    if voided:
+        text = text[len("Voided:"):].strip()
+    return TX_KINDS.get(text) or ("charge" if text.startswith("Misc Charge") else "other"), voided
+
+
+def tx_text(value, limit=500):
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        raise ValueError("expected text")
+    return str(value).strip()[:limit]
+
+
+def tx_store(sale_key):
+    """The store is the first part of the sale number: 003-12345 was rung up at store 3."""
+    head = sale_key.split("-", 1)[0]
+    return str(int(head)) if head.isdigit() else ""
+
+
+def tx_line(r, key, n):
+    if not isinstance(r, dict):
+        raise ValueError("a transaction line is not an object")
+    kind, voided = tx_kind(r.get("LineType"))
+    amount = r.get("Amount")
+    amount = None if amount in (None, "") else round(sale_amount(amount), 2)
+    if amount is not None and abs(amount) > 1e9:
+        raise ValueError("a transaction amount is out of range")
+    date = tx_text(r.get("SaleDate"), 40)
+    assoc = r.get("AssociateID")
+    return {"sale_key": key, "line_no": n, "line_type": tx_text(r.get("LineType"), 100), "kind": kind,
+            "voided": int(voided), "item_key": tx_text(r.get("ItemKey"), 64), "piece_key": None,
+            "amount": amount, "description": tx_text(r.get("Description")),
+            "reference_no": tx_text(r.get("ReferenceNo"), 64),
+            "associate_id": "" if assoc in (None, "", 0, "0") else tx_text(assoc, 32),
+            "associate_name": tx_text(r.get("AssociateName"), 100),
+            "day": date[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", date) else "",
+            "store_id": tx_store(key), "customer_key": tx_text(r.get("CustomerKey"), 64),
+            "_date": date}
+
+
+def process_transactions(db, cfg, records):
+    """Store the lines of every sale in the file. Edge sends all of a sale's lines together,
+    so the lines a file holds for a sale replace the ones stored. Nothing is sent to
+    destinations: sale events still come from the item files."""
+    sales = {}
+    for rec in records:
+        r = unwrap(rec)
+        key = tx_text(r.get("SaleKey"), 64)
+        if not key:
+            raise ValueError("a transaction line has no SaleKey")
+        sales.setdefault(key, []).append(r)
+    changed, stamp, touched = 0, now_iso(), []
+    for key, rows in sales.items():
+        lines = [tx_line(r, key, n) for n, r in enumerate(rows)]
+        dig = digest_of([{k: v for k, v in l.items() if k != "piece_key"} for l in lines])
+        old = db.execute("SELECT digest FROM transactions WHERE sale_key=?", (key,)).fetchone()
+        if old and old[0] == dig:
+            continue
+        dates = sorted(l["_date"] for l in lines if l["_date"])
+        date = dates[0] if dates else ""
+        db.execute("DELETE FROM transaction_lines WHERE sale_key=?", (key,))
+        db.executemany(f"INSERT INTO transaction_lines ({', '.join(TX_LINE_COLS)}) VALUES "
+                       f"({marks(TX_LINE_COLS)})", [tuple(l[c] for c in TX_LINE_COLS) for l in lines])
+        db.execute("INSERT OR REPLACE INTO transactions (sale_key, sale_date, day, store_id, customer_key, "
+                   "lines, digest, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                   (key, date, date[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", date) else "", tx_store(key),
+                    next((l["customer_key"] for l in lines if l["customer_key"]), ""), len(lines), dig, stamp))
+        touched.append(key)
+        changed += 1
+    link_transactions(db, touched)
+    return changed
+
+
+def link_transactions(db, sale_keys):
+    """Point each piece line at the piece the bridge holds. Edge's transaction export keys some
+    pieces differently from its item export, so a line is matched by piece key first, then
+    by its replacement key, then within the same sale by what it sold for."""
+    sale_keys = [k for k in sale_keys if k]
+    if not sale_keys:
+        return
+    have = db.execute("SELECT name FROM sqlite_master WHERE name='transaction_lines'").fetchone()
+    if not have:
+        return
+    for i in range(0, len(sale_keys), 500):
+        chunk = sale_keys[i:i + 500]
+        lines = db.execute(f"SELECT sale_key, line_no, item_key, amount FROM transaction_lines WHERE "
+                           f"sale_key IN ({marks(chunk)}) AND kind IN {SQL_MERCH} AND item_key <> ''",
+                           chunk).fetchall()
+        if not lines:
+            continue
+        keys = sorted({l["item_key"] for l in lines})
+        known = set()
+        for j in range(0, len(keys), 500):
+            part = keys[j:j + 500]
+            known.update(r[0] for r in db.execute(
+                f"SELECT item_key FROM items WHERE item_key IN ({marks(part)})", part))
+        renamed = {}
+        for j in range(0, len(keys), 500):
+            part = keys[j:j + 500]
+            for r in db.execute(f"SELECT json_extract(data, '$.ItemNewItKey') AS k, item_key FROM items "
+                                f"WHERE json_extract(data, '$.ItemNewItKey') IN ({marks(part)})", part):
+                renamed.setdefault(r[0], r[1])
+        in_sale = {}
+        for r in db.execute(f"SELECT sale_key, item_key, json_extract(data, '$.ItemSalePrice') AS price "
+                            f"FROM items WHERE sale_key IN ({marks(chunk)})", chunk):
+            in_sale.setdefault(r["sale_key"], []).append([r["item_key"], r["price"]])
+        out, used = {}, set()
+        for l in lines:
+            k = l["item_key"] if l["item_key"] in known else renamed.get(l["item_key"])
+            if k:
+                out[(l["sale_key"], l["line_no"])] = k
+                used.add(k)
+        for l in lines:  # what is left: same sale, same price
+            if (l["sale_key"], l["line_no"]) in out:
+                continue
+            for cand in in_sale.get(l["sale_key"], []):
+                try:
+                    same = cand[1] is not None and abs(float(cand[1]) - float(l["amount"] or 0)) < 0.5
+                except (TypeError, ValueError):
+                    same = False
+                if cand[0] not in used and same:
+                    out[(l["sale_key"], l["line_no"])] = cand[0]
+                    used.add(cand[0])
+                    break
+        for sk in chunk:  # one line and one piece left in a sale: they are the same piece
+            left = [l for l in lines if l["sale_key"] == sk and (sk, l["line_no"]) not in out]
+            free = [c for c in in_sale.get(sk, []) if c[0] not in used]
+            if len(left) == 1 and len(free) == 1:
+                out[(sk, left[0]["line_no"])] = free[0][0]
+                used.add(free[0][0])
+        db.executemany("UPDATE transaction_lines SET piece_key=? WHERE sale_key=? AND line_no=?",
+                       [(v, k[0], k[1]) for k, v in out.items()])
+    # A return is its own transaction: it takes the piece from another line with the same key.
+    db.execute(f"UPDATE transaction_lines SET piece_key = (SELECT t.piece_key FROM transaction_lines t "
+               f"WHERE t.item_key = transaction_lines.item_key AND t.piece_key IS NOT NULL LIMIT 1) "
+               f"WHERE piece_key IS NULL AND item_key <> '' AND kind IN {SQL_MERCH} AND EXISTS (SELECT 1 FROM "
+               f"transaction_lines t WHERE t.item_key = transaction_lines.item_key AND t.piece_key IS NOT NULL)")
+
+
 def process_inbox(db, cfg, dry_run=False):
     inbox = cfg["inbox"]
     # archive_dir keeps processed files out of the upload account's reach. Unset, they stay
@@ -898,6 +1081,8 @@ def process_inbox(db, cfg, dry_run=False):
     # Customers first, so a sale in the same batch can pick up its customer.
     jobs = [("customer", p) for p in sorted(glob.glob(os.path.join(inbox, "*CustomerList.json")))]
     jobs += [("item", p) for p in sorted(glob.glob(os.path.join(inbox, "*ItemList.json")))]
+    # Transactions last, so their pieces are already stored when they are linked.
+    jobs += [("transaction", p) for p in sorted(glob.glob(os.path.join(inbox, "*Transaction.json")))]
     # Whoever uploads owns the inbox. A link planted there must never steer the bridge
     # into reading, writing or deleting somewhere else on the server.
     for folder in kept_dirs:
@@ -948,7 +1133,7 @@ def process_inbox(db, cfg, dry_run=False):
             if isinstance(doc, list):
                 records = doc
             elif isinstance(doc, dict):
-                top = "Customers" if kind == "customer" else "Items"
+                top = {"customer": "Customers", "item": "Items", "transaction": "TransactionLines"}[kind]
                 records = doc.get(top) or doc.get(top.lower()) or []
             else:
                 raise ValueError("expected a list of records")
@@ -960,7 +1145,8 @@ def process_inbox(db, cfg, dry_run=False):
             if not dry_run:
                 put_away(path, failed_dir, file_hash, raw=raw)
             continue
-        handler = process_customers if kind == "customer" else process_items
+        handler = {"customer": process_customers, "item": process_items,
+                   "transaction": process_transactions}[kind]
         try:
             changed = handler(db, cfg, records)
         except (MemoryError, OSError, sqlite3.Error, db_module(cfg).Error):
@@ -995,9 +1181,149 @@ def process_inbox(db, cfg, dry_run=False):
         # go once they are older than the retention period (a day at the least).
         cutoff = time.time() - max(cfg["retention_days"], 1) * 86400
         for other in glob.glob(os.path.join(inbox, "*")):
-            if os.path.isfile(other) and not other.endswith(("ItemList.json", "CustomerList.json")) \
+            if os.path.isfile(other) and not other.endswith(("ItemList.json", "CustomerList.json", "Transaction.json")) \
                     and os.path.getmtime(other) < cutoff:
                 os.remove(other)
+
+
+# --------------------------------------------------------------------------
+# Sales reports, from the transaction lines. Voided lines never count.
+# --------------------------------------------------------------------------
+
+def store_names(cfg):
+    names = cfg.get("store_names") or {}
+    return {str(k): str(v) for k, v in names.items()} if isinstance(names, dict) else {}
+
+
+def has_transactions(db):
+    return bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='transaction_lines'").fetchone()) and \
+        bool(db.execute("SELECT 1 FROM transaction_lines LIMIT 1").fetchone())
+
+
+def year_before(day_text):
+    d = datetime.strptime(day_text, "%Y-%m-%d").date()
+    try:
+        return d.replace(year=d.year - 1).isoformat()
+    except ValueError:  # 29 February
+        return d.replace(year=d.year - 1, day=28).isoformat()
+
+
+def report_dates(frm, to):
+    """The asked range, as two dates. Defaults: the last 30 days up to the newest sale."""
+    for v in (frm, to):
+        if v and not re.match(r"^\d{4}-\d{2}-\d{2}$", v):
+            raise ValueError("dates look like 2026-01-31")
+    if to:
+        datetime.strptime(to, "%Y-%m-%d")
+    if frm:
+        datetime.strptime(frm, "%Y-%m-%d")
+    return frm, to
+
+
+REPORT_SUMS = (f"ROUND(COALESCE(SUM(CASE WHEN kind IN {SQL_MERCH} THEN amount END), 0), 2) AS net, "
+               f"ROUND(COALESCE(SUM(CASE WHEN kind IN {SQL_PIECE} THEN amount END), 0), 2) AS gross, "
+               f"COUNT(DISTINCT CASE WHEN kind IN {SQL_PIECE} AND amount > 0 THEN sale_key END) AS sales, "
+               f"COALESCE(SUM(kind IN {SQL_PIECE}), 0) AS pieces, "
+               "COALESCE(SUM(kind = 'return'), 0) AS returns, "
+               "ROUND(COALESCE(SUM(CASE WHEN kind = 'return' THEN amount END), 0), 2) AS returned")
+
+
+def with_average(row):
+    out = dict(row)
+    out["average_sale"] = round(out["gross"] / out["sales"], 2) if out.get("sales") else None
+    return out
+
+
+def sales_report(db, cfg, frm=None, to=None, store=None, top=15):
+    """Everything the reports page shows for one date range, optionally one store."""
+    frm, to = report_dates(frm, to)
+    if not has_transactions(db):
+        return {"available": False}
+    newest = db.execute("SELECT MAX(day) FROM transaction_lines WHERE day <> ''").fetchone()[0]
+    oldest = db.execute("SELECT MIN(day) FROM transaction_lines WHERE day <> ''").fetchone()[0]
+    to = to or newest
+    frm = frm or (datetime.strptime(to, "%Y-%m-%d").date() - timedelta(days=29)).isoformat()
+    if frm > to:
+        frm, to = to, frm
+    names = store_names(cfg)
+    where, args = "voided = 0 AND day >= ? AND day <= ?", [frm, to]
+    if store:
+        where += " AND store_id = ?"
+        args.append(str(store))
+    one = lambda sql, a: db.execute(sql, a).fetchone()
+    totals = with_average(one(f"SELECT {REPORT_SUMS} FROM transaction_lines WHERE {where}", args))
+    last_year = with_average(one(f"SELECT {REPORT_SUMS} FROM transaction_lines WHERE {where}",
+                                 [year_before(frm), year_before(to)] + args[2:]))
+    span = (datetime.strptime(to, "%Y-%m-%d") - datetime.strptime(frm, "%Y-%m-%d")).days + 1
+    grain = "day" if span <= 92 else "month"
+    cut = "day" if grain == "day" else "substr(day, 1, 7)"
+    got = {r["period"]: r for r in db.execute(
+        f"SELECT {cut} AS period, {REPORT_SUMS} FROM transaction_lines WHERE {where} AND kind IN {SQL_MERCH} "
+        "GROUP BY period", args)}
+    periods, d = [], datetime.strptime(frm, "%Y-%m-%d").date()
+    end = datetime.strptime(to, "%Y-%m-%d").date()
+    while d <= end:  # every day or month in the range, zero when nothing sold
+        key = d.isoformat() if grain == "day" else d.isoformat()[:7]
+        if not periods or periods[-1]["period"] != key:
+            r = got.get(key)
+            periods.append({"period": key, "net": r["net"] if r else 0, "sales": r["sales"] if r else 0})
+        d += timedelta(days=1)
+    by_store = [dict(with_average(r), name=names.get(r["store_id"], "Store " + r["store_id"]))
+                for r in db.execute(f"SELECT store_id, {REPORT_SUMS} FROM transaction_lines WHERE {where} "
+                                    f"AND kind IN {SQL_MERCH} GROUP BY store_id ORDER BY net DESC", args)]
+    by_staff = [with_average(r) for r in db.execute(
+        f"SELECT associate_id, (SELECT t.associate_name FROM transaction_lines t WHERE t.associate_id = "
+        f"l.associate_id AND t.associate_name <> '' ORDER BY t.day DESC LIMIT 1) AS name, {REPORT_SUMS} "
+        f"FROM transaction_lines l WHERE {where} AND kind IN {SQL_MERCH} GROUP BY associate_id ORDER BY net DESC",
+        args)]
+    brand = "json_extract(i.data, '$.Vendors[0].PairValue.VendorName')"
+    category = "json_extract(i.data, '$.CategoryName')"
+    lw = where.replace("voided", "l.voided").replace("day ", "l.day ").replace("store_id", "l.store_id")
+    def grouped(expr):
+        return [with_average(r) for r in db.execute(
+            f"SELECT {expr} AS label, {REPORT_SUMS.replace('kind', 'l.kind').replace('amount', 'l.amount').replace('sale_key', 'l.sale_key')} "
+            f"FROM transaction_lines l LEFT JOIN items i ON i.item_key = l.piece_key "
+            f"WHERE {lw} AND l.kind IN {SQL_MERCH} GROUP BY label ORDER BY net DESC LIMIT 50", args)]
+    by_brand, by_category = grouped(brand), grouped(category)
+    known = one(f"SELECT ROUND(COALESCE(SUM(l.amount), 0), 2) FROM transaction_lines l JOIN items i "
+                f"ON i.item_key = l.piece_key WHERE {lw} AND l.kind IN {SQL_PIECE}", args)[0]
+    top_rows = [dict(r) for r in db.execute(
+        f"SELECT COALESCE(NULLIF(i.sku, ''), l.description) AS label, NULLIF(i.sku, '') AS sku, "
+        f"MAX({brand}) AS brand, MAX(l.description) AS description, COUNT(*) AS pieces, "
+        f"ROUND(SUM(l.amount), 2) AS net FROM transaction_lines l LEFT JOIN items i ON i.item_key = l.piece_key "
+        f"WHERE {lw} AND l.kind IN {SQL_PIECE} GROUP BY label ORDER BY net DESC LIMIT ?", args + [int(top)])]
+    services = [dict(r) for r in db.execute(
+        f"SELECT kind, COUNT(*) AS lines, ROUND(COALESCE(SUM(amount), 0), 2) AS amount FROM transaction_lines "
+        f"WHERE {where} AND kind NOT IN {SQL_MERCH} GROUP BY kind ORDER BY amount DESC", args)]
+    voided = one(f"SELECT COUNT(*) FROM transaction_lines WHERE voided = 1 AND day >= ? AND day <= ?"
+                 + (" AND store_id = ?" if store else ""), args)[0]
+    stores = [{"store_id": r[0], "name": names.get(r[0], "Store " + r[0])} for r in db.execute(
+        "SELECT DISTINCT store_id FROM transaction_lines WHERE store_id <> '' ORDER BY CAST(store_id AS INTEGER)")]
+    return {"available": True, "from": frm, "to": to, "store": store or None, "first_day": oldest,
+            "last_day": newest, "currency": cfg["currency"], "totals": totals, "last_year": last_year,
+            "grain": grain, "periods": periods, "by_store": by_store, "by_staff": by_staff,
+            "by_brand": by_brand, "by_category": by_category, "top": top_rows, "services": services,
+            "voided_lines": voided, "stores": stores,
+            "brand_coverage": round(known / totals["gross"], 3) if totals["gross"] else None}
+
+
+def transaction_out(db, row, staff=True):
+    """One transaction with its lines. staff=False leaves out who rang it up."""
+    lines = []
+    for l in db.execute("SELECT * FROM transaction_lines WHERE sale_key=? ORDER BY line_no", (row["sale_key"],)):
+        d = {"line_no": l["line_no"], "line_type": l["line_type"], "kind": l["kind"], "voided": bool(l["voided"]),
+             "item_key": l["item_key"] or None, "piece_key": l["piece_key"], "amount": l["amount"],
+             "description": l["description"], "reference_no": l["reference_no"] or None,
+             "associate_id": l["associate_id"] or None}
+        if staff:
+            d["associate_name"] = l["associate_name"] or None
+        lines.append(d)
+    live = [l for l in lines if not l["voided"]]
+    return {"sale_key": row["sale_key"], "date": row["sale_date"], "day": row["day"], "store_id": row["store_id"],
+            "customer_key": row["customer_key"] or None,
+            "net": round(sum(l["amount"] or 0 for l in live if l["kind"] in MERCH_KINDS), 2),
+            "total": round(sum(l["amount"] or 0 for l in live), 2),
+            "kinds": sorted({l["kind"] for l in live}), "lines": lines, "updated_at": row["updated_at"]}
 
 
 # --------------------------------------------------------------------------
@@ -1320,6 +1646,23 @@ button.plain:hover{text-decoration-color:var(--forest)}
 button.primary{font:500 15px var(--sans);background:var(--forest);color:var(--paper);border:0;border-radius:4px;padding:11px 20px;cursor:pointer}
 button.primary:disabled{opacity:.5;cursor:default}
 code{font:13px ui-monospace,Menlo,monospace;background:var(--tint);padding:1px 5px;border-radius:3px}
+.stat .cmp{display:block;font-size:12px;color:var(--muted);margin-top:2px}
+.filters{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin:0 0 28px}
+.filters input[type=date],.filters select{font:inherit;font-size:14px;color:var(--ink);background:var(--card);border:0;box-shadow:var(--shadow);border-radius:4px;padding:9px 10px}
+.chart{position:relative;background:var(--card);box-shadow:var(--shadow);border-radius:4px;padding:16px 16px 8px}
+.chart svg{display:block;width:100%;height:auto}
+.chart .axis{font:12px var(--sans);fill:var(--muted)}
+.chart .grid{stroke:var(--rule-soft);stroke-width:1}
+.chart .base{stroke:var(--rule);stroke-width:1}
+.chart .barm{fill:var(--forest)}
+.chart .hit:hover+.barm,.chart .barm.on{fill:#2d6a4a}
+.tip{position:absolute;pointer-events:none;background:var(--ink);color:var(--paper);font-size:13px;line-height:1.4;padding:8px 10px;border-radius:4px;white-space:nowrap;transform:translate(-50%,-100%);display:none}
+.share{display:flex;align-items:center;gap:10px;justify-content:flex-end}
+.share i{display:block;height:8px;background:var(--sage);border-radius:0 4px 4px 0;min-width:2px}
+.grid2{display:grid;gap:24px}
+@media(min-width:900px){.grid2{grid-template-columns:1fr 1fr}}
+.void td{color:var(--muted);text-decoration:line-through}
+.grid2 td:first-child{min-width:140px}
 footer{border-top:1px solid var(--rule);padding:24px 0 40px;font-size:13px;color:var(--muted)}
 @media(max-width:640px){h1{font-size:34px}.hide-sm{display:none}th,td{padding:11px 8px}.caret{width:20px;padding-left:10px}.sku{white-space:normal;overflow-wrap:anywhere}tr.detail>td{padding:4px 4px 14px}tr.detail th,tr.detail td{padding:9px 6px}.stats{gap:24px}.row{grid-template-columns:110px 1fr}}
 </style>
@@ -1327,7 +1670,7 @@ footer{border-top:1px solid var(--rule);padding:24px 0 40px;font-size:13px;color
 <body>
 <header><div class="wrap">
   <a class="mark" href="#/inventory" aria-label="H&amp;CO"><img alt="H&amp;CO" src="data:image/png;base64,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"></a><span class="product">Edge Bridge</span>
-  <nav><a href="#/inventory" data-v="inventory">Inventory</a><a href="#/sales" data-v="sales">Sales</a><a href="#/customers" data-v="customers">Customers</a><a href="#/settings" data-v="settings">Settings</a></nav>
+  <nav><a href="#/reports" data-v="reports">Reports</a><a href="#/inventory" data-v="inventory">Inventory</a><a href="#/sales" data-v="sales">Sales</a><a href="#/customers" data-v="customers">Customers</a><a href="#/settings" data-v="settings">Settings</a></nav>
 </div></header>
 <main><div class="wrap" id="app"></div></main>
 <footer><div class="wrap">Edge Bridge, built by <a href="https://www.itshco.com">H&amp;CO.</a> <span id="foot"></span></div></footer>
@@ -1503,9 +1846,21 @@ function salesTable(rows, withCustomer) {
     }))));
 }
 function sales(params) {
-  var app = document.getElementById("app"), q = params.get("q") || "", page = 0, list = h("div"), stats = h("div", {class: "stats"});
+  var app = document.getElementById("app");
+  put(app, h("h1", null, "Sales"), h("div", {class: "sub"}, "Loading"));
+  api("summary").then(function (s) {
+    var sent = params.get("view") === "sent" || !s.transactions;
+    var seg = s.transactions ? h("div", {class: "seg"},
+      h("button", {class: sent ? "" : "on", onclick: function () { location.hash = "#/sales"; }}, "Every transaction"),
+      h("button", {class: sent ? "on" : "", onclick: function () { location.hash = "#/sales?view=sent"; }}, "Sales sent on")) : null;
+    if (sent) sentSales(params, app, seg); else txSales(params, app, seg);
+  }).catch(fail(app));
+}
+function sentSales(params, app, seg) {
+  var q = params.get("q") || "", page = 0, list = h("div"), stats = h("div", {class: "stats"});
   put(app, h("h1", null, "Sales"), stats,
-    h("div", {class: "bar"}, searchBox("Search sale number, customer, SKU or serial number", q, function (v) { q = v; page = 0; load(); })), list);
+    h("div", {class: "bar"}, searchBox("Search sale number, customer, SKU or serial number", q, function (v) { q = v; page = 0; load(); }), seg),
+    seg ? h("p", {class: "note"}, "These are the sales worked out from Edge's item files, the ones sent on to destinations. Every transaction has the full detail.") : null, list);
   api("summary").then(function (s) {
     put(stats, stat(count(s.sales), "sales on record"), stat(money(s.sales_total), "total before tax"), stat(count(s.layaways), "open layaways"));
   }).catch(function () {});
@@ -1513,6 +1868,192 @@ function sales(params) {
     api("sales?page=" + page + "&q=" + encodeURIComponent(q)).then(function (res) {
       put(list, res.rows.length ? salesTable(res.rows, true)
         : h("div", {class: "card empty"}, q ? "Nothing matches that search." : "No sales yet."),
+        pager(res, page, function (p) { page = p; load(); window.scrollTo(0, 0); }));
+    }).catch(fail(list));
+  }
+  load();
+}
+
+// ---- Reports and transactions: what Edge rang up, line by line
+var KIND_NAMES = {sale: "Piece sold", layaway: "Layaway pickup", special_order: "Special order pickup", custom: "Custom pickup",
+  "return": "Return", trade: "Trade-in", repair: "Repair", appraisal: "Appraisal", gift_certificate: "Gift certificate",
+  shipping: "Shipping", charge: "Other charge", other: "Other"};
+function pad2(n) { return String(n).padStart(2, "0"); }
+function isoDay(d) { return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()); }
+function parseDay(s) { var p = String(s).split("-"); return new Date(+p[0], +p[1] - 1, +(p[2] || 1)); }
+function shortDay(s) { return parseDay(s).toLocaleDateString(undefined, s.length > 7 ? {day: "numeric", month: "short"} : {month: "short", year: "numeric"}); }
+function compact(v) {
+  return new Intl.NumberFormat(undefined, {style: "currency", currency: CUR, notation: "compact", maximumFractionDigits: 1}).format(v);
+}
+function change(now, before) {
+  if (!before) return "nothing a year before";
+  var pct = Math.round((now - before) / Math.abs(before) * 100);
+  return (pct > 0 ? "+" : "") + pct + "% on a year before";
+}
+function statCmp(value, label, now, before) {
+  return h("div", {class: "stat"}, h("b", null, value), h("span", null, label), h("span", {class: "cmp"}, change(now, before)));
+}
+function svg(tag, attrs) {
+  var e = document.createElementNS("http://www.w3.org/2000/svg", tag), k;
+  for (k in (attrs || {})) e.setAttribute(k, attrs[k]);
+  [].slice.call(arguments, 2).forEach(function (c) { if (c != null) e.appendChild(c.nodeType ? c : document.createTextNode(String(c))); });
+  return e;
+}
+function niceMax(v) {
+  var p = Math.pow(10, Math.floor(Math.log10(v))), m = v / p;
+  return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p;
+}
+// Net sales per day or month: one series, so one colour and no legend. Hover a bar for its figures.
+function barChart(periods, grain) {
+  var W = 1000, H = 260, top = 12, bottom = 30, left = 70, n = periods.length || 1, plot = H - top - bottom;
+  var max = niceMax(Math.max.apply(null, periods.map(function (p) { return Math.max(0, p.net); }).concat([1])));
+  var step = (W - left) / n, bw = Math.max(1, Math.min(32, step - 2));
+  var tip = h("div", {class: "tip"}), box = h("div", {class: "chart"});
+  var g = svg("svg", {viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Net sales by " + grain});
+  [0, 0.5, 1].forEach(function (f) {
+    var y = top + plot * (1 - f);
+    g.appendChild(svg("line", {x1: left, x2: W, y1: y, y2: y, class: f ? "grid" : "base"}));
+    g.appendChild(svg("text", {x: left - 10, y: y + 4, "text-anchor": "end", class: "axis"}, compact(max * f)));
+  });
+  var every = Math.max(1, Math.ceil(n / 8));
+  periods.forEach(function (p, i) {
+    var v = Math.max(0, p.net), bh = plot * v / max, x = left + i * step + (step - bw) / 2, y = top + plot - bh;
+    var hit = svg("rect", {x: left + i * step, y: top, width: step, height: plot, fill: "transparent", class: "hit"});
+    var bar = svg("rect", {x: x, y: y, width: bw, height: Math.max(0, bh), rx: Math.min(4, bw / 2), class: "barm"});
+    function show() {
+      bar.classList.add("on");
+      put(tip, h("div", null, h("b", null, grain === "day" ? day(p.period) : shortDay(p.period))),
+        h("div", null, money(p.net) + " net"), h("div", null, count(p.sales) + (p.sales === 1 ? " sale" : " sales")));
+      var r = box.getBoundingClientRect(), sx = r.width / W;
+      tip.style.left = (16 + (x + bw / 2) * sx * ((r.width - 32) / r.width)) + "px";
+      tip.style.top = (16 + y * sx * ((r.width - 32) / r.width) - 6) + "px";
+      tip.style.display = "block";
+    }
+    function hide() { bar.classList.remove("on"); tip.style.display = "none"; }
+    hit.addEventListener("mouseenter", show); hit.addEventListener("mouseleave", hide);
+    hit.addEventListener("touchstart", show, {passive: true});
+    g.appendChild(hit); g.appendChild(bar);
+    if (i % every === 0) g.appendChild(svg("text", {x: left + i * step + step / 2, y: H - 8, "text-anchor": "middle", class: "axis"}, shortDay(p.period)));
+  });
+  box.appendChild(g); box.appendChild(tip);
+  return box;
+}
+// A ranked table: each row's net sales with a bar for its share of the largest.
+function rankTable(rows, cols, link) {
+  var max = Math.max.apply(null, rows.map(function (r) { return Math.abs(r.net || 0); }).concat([1]));
+  return rows.length ? h("div", {class: "card"}, h("table", null,
+    h("thead", null, h("tr", null, cols.map(function (c) { return h("th", {class: c[2] ? "num" : ""}, c[0]); }))),
+    h("tbody", null, rows.map(function (r) {
+      return h("tr", null, cols.map(function (c, i) {
+        var v = c[1](r);
+        if (i === 0 && link) return h("td", null, h("a", {href: link(r)}, v));
+        if (c[3]) return h("td", {class: "num"}, h("div", {class: "share"}, v, h("i", {style: "width:" + Math.round(70 * Math.abs(r.net || 0) / max) + "px"})));
+        return h("td", {class: c[2] ? "num" : ""}, v);
+      }));
+    })))) : h("div", {class: "card empty"}, "Nothing in this range.");
+}
+function reports(params) {
+  var app = document.getElementById("app");
+  put(app, h("h1", null, "Reports"), h("div", {class: "sub"}, "Loading"));
+  var asked = {from: params.get("from") || "", to: params.get("to") || "", store: params.get("store") || ""};
+  api("report?" + new URLSearchParams(asked)).then(function (r) {
+    if (!r.available) {
+      return put(app, h("h1", null, "Reports"), h("div", {class: "card empty"},
+        "No transactions from Edge yet. Reports appear once Edge Data Transfer sends Transaction files (Upload Transactions, in its settings)."));
+    }
+    function go(change) {
+      var next = Object.assign({from: r.from, to: r.to, store: r.store || ""}, change);
+      location.hash = "#/reports?" + new URLSearchParams(next);
+    }
+    var end = parseDay(r.last_day), y = end.getFullYear(), m = end.getMonth();
+    var presets = [
+      ["Last 30 days", isoDay(new Date(y, m, end.getDate() - 29)), r.last_day],
+      ["This month", isoDay(new Date(y, m, 1)), r.last_day],
+      ["Last month", isoDay(new Date(y, m - 1, 1)), isoDay(new Date(y, m, 0))],
+      ["Year to date", isoDay(new Date(y, 0, 1)), r.last_day],
+      ["Last 12 months", isoDay(new Date(y, m - 11, 1)), r.last_day],
+      ["All", r.first_day, r.last_day]];
+    var seg = h("div", {class: "seg"}, presets.map(function (p) {
+      return h("button", {class: p[1] === r.from && p[2] === r.to ? "on" : "", onclick: function () { go({from: p[1], to: p[2]}); }}, p[0]);
+    }));
+    var fromIn = h("input", {type: "date", value: r.from, min: r.first_day, max: r.last_day, "aria-label": "From",
+      onchange: function (e) { if (e.target.value) go({from: e.target.value}); }});
+    var toIn = h("input", {type: "date", value: r.to, min: r.first_day, max: r.last_day, "aria-label": "To",
+      onchange: function (e) { if (e.target.value) go({to: e.target.value}); }});
+    var storeSel = h("select", {"aria-label": "Store", onchange: function (e) { go({store: e.target.value}); }},
+      h("option", {value: ""}, "All stores"), r.stores.map(function (s) {
+        return h("option", {value: s.store_id, selected: s.store_id === r.store ? "selected" : null}, s.name);
+      }));
+    var t = r.totals, ly = r.last_year, range = "from=" + r.from + "&to=" + r.to + (r.store ? "&store=" + r.store : "");
+    var cols = [["Net sales", function (x) { return money(x.net); }, true, true], ["Sales", function (x) { return count(x.sales); }, true],
+      ["Average sale", function (x) { return money(x.average_sale); }, true], ["Pieces", function (x) { return count(x.pieces); }, true]];
+    put(app, h("h1", null, "Reports"),
+      h("div", {class: "filters"}, seg, fromIn, h("span", {class: "sub"}, "to"), toIn, storeSel),
+      h("div", {class: "stats"},
+        statCmp(money(t.net), "net sales", t.net, ly.net), statCmp(count(t.sales), "sales", t.sales, ly.sales),
+        statCmp(money(t.average_sale), "average sale", t.average_sale || 0, ly.average_sale || 0),
+        statCmp(count(t.pieces), "pieces sold", t.pieces, ly.pieces),
+        h("div", {class: "stat"}, h("b", null, money(-t.returned)), h("span", null, count(t.returns) + " returned"))),
+      h("h2", {style: "margin-top:0"}, "Net sales by " + r.grain), barChart(r.periods, r.grain),
+      h("p", {class: "sub"}, "Net sales are pieces sold, layaway, special order and custom pickups, less returns, before tax. Voided lines are left out" +
+        (r.voided_lines ? " (" + count(r.voided_lines) + " in this range)" : "") + ". A sale is a transaction with at least one piece in it; the average sale is before returns."),
+      h("div", {class: "grid2"},
+        h("div", null, h("h2", null, "By store"), rankTable(r.by_store, [["Store", function (x) { return x.name; }]].concat(cols),
+          function (x) { return "#/reports?from=" + r.from + "&to=" + r.to + "&store=" + encodeURIComponent(x.store_id); })),
+        h("div", null, h("h2", null, "By staff"), rankTable(r.by_staff, [["Staff", function (x) { return x.associate_id ? (x.name || "Staff " + x.associate_id) : "No staff on the line"; }]].concat(cols),
+          function (x) { return "#/sales?" + range + (x.associate_id ? "&staff=" + encodeURIComponent(x.associate_id) : ""); })),
+        h("div", null, h("h2", null, "By brand"), rankTable(r.by_brand, [["Brand", function (x) { return x.label || "Not known"; }],
+          ["Net sales", function (x) { return money(x.net); }, true, true], ["Pieces", function (x) { return count(x.pieces); }, true]]),
+          r.brand_coverage != null && r.brand_coverage < 0.95 ? h("p", {class: "sub"}, Math.round(r.brand_coverage * 100) +
+            "% of sales in this range are linked to a piece the bridge holds. The rest show as Not known: Edge's item export leaves out most pieces that sold before the bridge started.") : null),
+        h("div", null, h("h2", null, "By category"), rankTable(r.by_category, [["Category", function (x) { return x.label || "Not known"; }],
+          ["Net sales", function (x) { return money(x.net); }, true, true], ["Pieces", function (x) { return count(x.pieces); }, true]])),
+        h("div", null, h("h2", null, "Top sellers"), rankTable(r.top, [["SKU or piece", function (x) { return x.label || "No description"; }],
+          ["Brand", function (x) { return x.brand || ""; }], ["Net sales", function (x) { return money(x.net); }, true, true],
+          ["Pieces", function (x) { return count(x.pieces); }, true]],
+          function (x) { return x.sku ? "#/sku/" + encodeURIComponent(x.sku) : "#/sales?" + range + "&q=" + encodeURIComponent(x.description || ""); })),
+        h("div", null, h("h2", null, "Services and other lines"), rankTable(r.services.map(function (x) { return Object.assign({net: x.amount}, x); }),
+          [["Line", function (x) { return KIND_NAMES[x.kind] || x.kind; }], ["Lines", function (x) { return count(x.lines); }, true],
+           ["Amount", function (x) { return money(x.amount); }, true, true]],
+          function (x) { return "#/sales?" + range + "&kind=" + x.kind; }))));
+  }).catch(fail(app));
+}
+function txLines(box, t) {
+  put(box, h("table", null,
+    h("thead", null, h("tr", null, h("th", null, "Line"), h("th", null, "Description"), h("th", {class: "hide-sm"}, "Staff"), h("th", {class: "num"}, "Amount"))),
+    h("tbody", null, t.lines.map(function (l) {
+      return h("tr", {class: l.voided ? "void" : ""}, h("td", null, l.line_type, l.reference_no ? h("div", {class: "sub"}, l.reference_no) : null),
+        h("td", null, l.piece_key ? h("a", {href: "#/item/" + encodeURIComponent(l.piece_key)}, l.description || l.piece_key) : (l.description || ""),
+          l.item_key ? h("div", {class: "sub"}, l.item_key) : null),
+        h("td", {class: "hide-sm"}, l.associate_name || ""), h("td", {class: "num"}, money(l.amount)));
+    }))));
+}
+function txTable(rows, stores, withCustomer) {
+  return h("div", {class: "card"}, h("table", null,
+    h("thead", null, h("tr", null, h("th", null, ""), h("th", null, "Date"), h("th", null, "Sale"), h("th", {class: "hide-sm"}, "Store"),
+      withCustomer ? h("th", null, "Customer") : null, h("th", {class: "hide-sm"}, "What"), h("th", {class: "num"}, "Total before tax"))),
+    h("tbody", null, rows.map(function (t) {
+      var who = t.customer_name || t.customer_key;
+      return openable([h("td", null, day(t.day)), h("td", {class: "sku"}, t.sale_key),
+        h("td", {class: "hide-sm"}, (stores || {})[t.store_id] || t.store_id),
+        withCustomer ? h("td", null, t.customer_key ? h("a", {href: "#/customer/" + encodeURIComponent(t.customer_key)}, who) : "") : null,
+        h("td", {class: "hide-sm"}, t.kinds.map(function (k) { return KIND_NAMES[k] || k; }).join(", ") || h("span", {class: "off"}, "Voided")),
+        h("td", {class: "num"}, money(t.total))], withCustomer ? 7 : 6, function (box) { txLines(box, t); });
+    }))));
+}
+function txSales(params, app, seg) {
+  var f = {q: params.get("q") || "", from: params.get("from") || "", to: params.get("to") || "", store: params.get("store") || "",
+    kind: params.get("kind") || "", staff: params.get("staff") || ""}, page = 0, list = h("div");
+  var narrowed = [f.from || f.to ? "from " + (f.from ? day(f.from) : "the start") + " to " + (f.to ? day(f.to) : "now") : null,
+    f.store ? "store " + f.store : null, f.kind ? (KIND_NAMES[f.kind] || f.kind).toLowerCase() + " lines" : null,
+    f.staff ? "rung up by one staff member" : null].filter(Boolean);
+  put(app, h("h1", null, "Sales"),
+    h("div", {class: "bar"}, searchBox("Search sale number, description, staff, customer or piece", f.q, function (v) { f.q = v; page = 0; load(); }), seg),
+    narrowed.length ? h("p", {class: "note"}, "Showing " + narrowed.join(", ") + ". ", h("a", {href: "#/sales"}, "Show all")) : null, list);
+  function load() {
+    api("transactions?page=" + page + "&" + new URLSearchParams(f)).then(function (res) {
+      put(list, res.rows.length ? txTable(res.rows, res.stores, true)
+        : h("div", {class: "card empty"}, "Nothing matches."),
         pager(res, page, function (p) { page = p; load(); window.scrollTo(0, 0); }));
     }).catch(fail(list));
   }
@@ -1557,11 +2098,15 @@ function customer(key) {
   put(app, h("div", {class: "sub"}, "Loading"));
   api("customer?key=" + encodeURIComponent(key)).then(function (d) {
     var c = d.customer, live = d.sales.filter(function (s) { return s.status !== "cancelled"; });
-    var spent = live.reduce(function (t, s) { return t + s.total; }, 0);
+    var spent = live.reduce(function (t, s) { return t + s.total; }, 0), txs = d.transactions || [];
+    if (txs.length) {
+      live = txs.filter(function (t) { return t.kinds.some(function (k) { return ["sale", "layaway", "special_order", "custom"].indexOf(k) >= 0; }); });
+      spent = txs.reduce(function (a, t) { return a + t.net; }, 0);
+    }
     var name = [c.first_name, c.last_name].filter(Boolean).join(" ") || c.company || c.customer_key;
     var isDate = /^\d{4}-\d{2}-\d{2}T/;
     put(app, h("a", {class: "back", href: "#/customers"}, "All customers"), h("h1", null, name),
-      h("div", {class: "stats"}, stat(count(live.length), live.length === 1 ? "sale" : "sales"), stat(money(spent), "spent before tax"),
+      h("div", {class: "stats"}, stat(count(live.length), live.length === 1 ? "sale" : "sales"), stat(money(spent), txs.length ? "net spent before tax" : "spent before tax"),
         c.date_entered ? stat(day(c.date_entered), "customer since") : null),
       c.inactive ? h("p", {class: "note"}, "Edge marks this customer as inactive.") : null,
       h("div", {class: "cols"},
@@ -1573,7 +2118,7 @@ function customer(key) {
           return [p[0], typeof p[1] === "string" && isDate.test(p[1]) ? day(p[1]) : p[1] === true ? "Yes" : p[1] === false ? "No" : p[1]];
         })))),
       h("h2", null, "Purchases"),
-      d.sales.length ? salesTable(d.sales, false) : h("div", {class: "card empty"}, "No sales on record for this customer."));
+      txs.length ? txTable(txs, null, false) : d.sales.length ? salesTable(d.sales, false) : h("div", {class: "card empty"}, "No sales on record for this customer."));
   }).catch(fail(app));
 }
 
@@ -1610,7 +2155,13 @@ function item(key) {
             ["Discount from retail", line && line.discount ? money(line.discount) : null],
             ["Customer", c ? h("a", {href: "#/customer/" + encodeURIComponent(c.key)}, [c.first_name, c.last_name].filter(Boolean).join(" ") || c.key) : null],
             ["Pieces in the sale", s.items.length]]) : h("div", {class: "card empty"}, "Edge marks this piece sold but sent no sale number.")) : null),
-        h("div", null, h("h2", {style: "margin-top:0"}, "Everything else Edge holds"), rows(d.extra.map(function (x) { return [x[0], shown(x[1])]; })))));
+        h("div", null, h("h2", {style: "margin-top:0"}, "Everything else Edge holds"), rows(d.extra.map(function (x) { return [x[0], shown(x[1])]; })))),
+      d.transactions && d.transactions.length ? h("div", null, h("h2", null, "In Edge's transactions"), h("div", {class: "card"}, h("table", null,
+        h("thead", null, h("tr", null, h("th", null, "Date"), h("th", null, "Sale"), h("th", null, "Line"), h("th", {class: "num"}, "Amount"))),
+        h("tbody", null, d.transactions.map(function (l) {
+          return h("tr", {class: l.voided ? "void" : ""}, h("td", null, day(l.day)), h("td", null, h("a", {href: "#/sales?q=" + encodeURIComponent(l.sale_key)}, l.sale_key)),
+            h("td", null, l.line_type), h("td", {class: "num"}, money(l.amount)));
+        }))))) : null);
   }).catch(fail(app));
 }
 function label_js(f) { return f.replace(/^Item/, "").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase(); }
@@ -1747,6 +2298,7 @@ function route() {
   });
   window.scrollTo(0, 0);
   if (view === "settings") settings();
+  else if (view === "reports") reports(params);
   else if (view === "sales") sales(params);
   else if (view === "customers") customers(params);
   else if (view === "customer") customer(decodeURIComponent(path.slice(1).join("/")));
@@ -1839,6 +2391,7 @@ def ui_query(db, cfg, path, q):
             "buyers": one("SELECT COUNT(DISTINCT customer_key) FROM sale_lines WHERE customer_key <> ''"),
             "last_file": last[0] if last else None,
             "failed": one("SELECT COUNT(*) FROM outbox WHERE state='failed'"),
+            "transactions": one("SELECT COUNT(*) FROM transactions") if has_transactions(db) else 0,
         }
 
     if path == "skus":
@@ -1885,7 +2438,11 @@ def ui_query(db, cfg, path, q):
         piece = item_event(row["item_key"], data, row["state"], row["sku"], cfg)
         sale = db.execute("SELECT payload FROM sales WHERE sale_key=?", (piece["sale_key"],)).fetchone() \
             if piece["sale_key"] else None
+        tx_lines = [dict(r) for r in db.execute(
+            "SELECT sale_key, day, line_type, amount, voided FROM transaction_lines WHERE piece_key=? "
+            "ORDER BY day", (row["item_key"],))] if has_transactions(db) else []
         return {"piece": piece, "sku_source": row["sku_source"], "updated_at": row["updated_at"],
+                "transactions": tx_lines,
                 "extra": [[label_of(k), v] for k, v in data.items() if k not in ITEM_SHOWN and filled(v)],
                 "sale": json.loads(sale["payload"]) if sale else None,
                 "siblings": one("SELECT COUNT(*) FROM items WHERE sku=? AND state <> 'removed'", (row["sku"],))
@@ -1910,22 +2467,73 @@ def ui_query(db, cfg, path, q):
         return {"total": one(f"SELECT COUNT(*) FROM sales{clause}", args),
                 "rows": [json.loads(r["payload"]) for r in rows]}
 
+    if path == "report":
+        return sales_report(db, cfg, q.get("from") or None, q.get("to") or None, q.get("store") or None)
+
+    if path in ("transactions", "transaction"):
+        if not has_transactions(db):
+            return {"total": 0, "rows": [], "available": False} if path == "transactions" else None
+        cust = ("(SELECT TRIM(COALESCE(json_extract(c.data, '$.CustomerFirstName'), '') || ' ' || "
+                "COALESCE(json_extract(c.data, '$.CustomerLastName'), '')) FROM customers c "
+                "WHERE c.customer_key = t.customer_key) AS customer_name")
+        if path == "transaction":
+            row = db.execute(f"SELECT t.*, {cust} FROM transactions t WHERE sale_key=?", (q.get("key", ""),)).fetchone()
+            if not row:
+                return None
+            out = transaction_out(db, row)
+            out["customer_name"] = row["customer_name"]
+            return out
+        where, args = ["1=1"], []
+        if searching:
+            where.append("(t.sale_key LIKE ? OR t.customer_key LIKE ? OR t.sale_key IN (SELECT sale_key FROM "
+                         "transaction_lines WHERE description LIKE ? OR associate_name LIKE ? OR item_key LIKE ? "
+                         "OR piece_key LIKE ?))")
+            args += [like] * 6
+        for name, op in (("from", ">="), ("to", "<=")):
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", q.get(name, "")):
+                where.append(f"t.day {op} ?"); args.append(q[name])
+        if q.get("store"):
+            where.append("t.store_id = ?"); args.append(q["store"])
+        if q.get("kind"):
+            where.append("t.sale_key IN (SELECT sale_key FROM transaction_lines WHERE kind = ? AND voided = 0)")
+            args.append(q["kind"])
+        if q.get("staff"):
+            where.append("t.sale_key IN (SELECT sale_key FROM transaction_lines WHERE associate_id = ?)")
+            args.append(q["staff"])
+        clause = " WHERE " + " AND ".join(where)
+        rows = db.execute(f"SELECT t.*, {cust} FROM transactions t{clause} ORDER BY t.sale_date DESC, t.sale_key DESC "
+                          "LIMIT ? OFFSET ?", args + [PAGE_SIZE, page * PAGE_SIZE]).fetchall()
+        out = []
+        for r in rows:
+            x = transaction_out(db, r)
+            x["customer_name"] = r["customer_name"]
+            out.append(x)
+        return {"total": one(f"SELECT COUNT(*) FROM transactions t{clause}", args), "rows": out, "available": True,
+                "stores": {k: v for k, v in store_names(cfg).items()}}
+
     if path == "customers":
         clause, args = "", []
         if searching:
             clause, args = " WHERE c.customer_key LIKE ? OR c.data LIKE ?", [like, like]
-        rows = db.execute(
+        # Page the customers first, then add up what only those customers spent.
+        page_rows = (
             "SELECT c.customer_key, json_extract(c.data, '$.CustomerFirstName') AS first_name, "
             "json_extract(c.data, '$.CustomerLastName') AS last_name, "
             "json_extract(c.data, '$.CustomerCompany') AS company, "
             "json_extract(c.data, '$.Emails[0].PairValue.EmailEmail') AS email, "
-            "json_extract(c.data, '$.Phones[0].PairValue.PhonePhone') AS phone, "
-            "a.sales, a.total_spent FROM customers c LEFT JOIN ("
-            "  SELECT customer_key AS ck, COUNT(DISTINCT sale_key) AS sales, "
-            "  ROUND(SUM(sale_price), 2) AS total_spent FROM sale_lines GROUP BY customer_key) a "
-            f"ON a.ck = c.customer_key{clause} "
-            "ORDER BY last_name COLLATE NOCASE, first_name COLLATE NOCASE LIMIT ? OFFSET ?",
-            args + [PAGE_SIZE, page * PAGE_SIZE]).fetchall()
+            "json_extract(c.data, '$.Phones[0].PairValue.PhonePhone') AS phone FROM customers c"
+            f"{clause} ORDER BY last_name COLLATE NOCASE, first_name COLLATE NOCASE LIMIT ? OFFSET ?")
+        if has_transactions(db):
+            spend = ("(SELECT COUNT(DISTINCT CASE WHEN t.kind IN " + SQL_PIECE + " THEN t.sale_key END) FROM "
+                     "transaction_lines t WHERE t.customer_key = p.customer_key AND t.voided = 0) AS sales, "
+                     "(SELECT ROUND(SUM(CASE WHEN t.kind IN " + SQL_MERCH + " THEN t.amount END), 2) FROM "
+                     "transaction_lines t WHERE t.customer_key = p.customer_key AND t.voided = 0) AS total_spent")
+        else:
+            spend = ("(SELECT COUNT(DISTINCT s.sale_key) FROM sale_lines s WHERE s.customer_key = p.customer_key) "
+                     "AS sales, (SELECT ROUND(SUM(s.sale_price), 2) FROM sale_lines s WHERE s.customer_key = "
+                     "p.customer_key) AS total_spent")
+        rows = db.execute(f"SELECT p.*, {spend} FROM ({page_rows}) p ORDER BY p.last_name COLLATE NOCASE, "
+                          "p.first_name COLLATE NOCASE", args + [PAGE_SIZE, page * PAGE_SIZE]).fetchall()
         return {"total": one(f"SELECT COUNT(*) FROM customers c{clause}", args),
                 "rows": [dict(r) for r in rows]}
 
@@ -1938,8 +2546,11 @@ def ui_query(db, cfg, path, q):
                  if k not in CUSTOMER_SHOWN and not isinstance(v, (list, dict)) and v not in (None, "")]
         sales = db.execute("SELECT payload FROM sales WHERE json_extract(payload, '$.customer.key') = ? "
                            "ORDER BY json_extract(payload, '$.date') DESC", (q["key"],)).fetchall()
+        txs = [transaction_out(db, r) for r in db.execute(
+            "SELECT * FROM transactions WHERE customer_key=? ORDER BY sale_date DESC LIMIT 500", (q["key"],))] \
+            if has_transactions(db) else []
         return {"customer": customer_event(q["key"], data), "extra": extra,
-                "sales": [json.loads(r["payload"]) for r in sales]}
+                "sales": [json.loads(r["payload"]) for r in sales], "transactions": txs}
     return None
 
 
@@ -2953,6 +3564,15 @@ def layer_query(db, cfg, scopes, parts, query, max_limit, layer):
                  "params": "since, until (YYYY-MM-DD), status=completed|cancelled, type=sale|layaway, "
                            "customer_key, sku, " + paging},
                 {"path": "/v1/sales/{sale_key}", "scope": "sales", "returns": "one sale"},
+                {"path": "/v1/transactions", "scope": "sales",
+                 "returns": "every transaction Edge sent, with all its lines: pieces, returns, repairs, "
+                            "special orders, gift certificates, shipping and charges, voided lines marked",
+                 "params": "since, until (YYYY-MM-DD), store, kind, customer_key, " + paging},
+                {"path": "/v1/transactions/{sale_key}", "scope": "sales", "returns": "one transaction"},
+                {"path": "/v1/reports/sales", "scope": "sales",
+                 "returns": "net sales, average sale, pieces and returns for a range, by day or month, store, "
+                            "staff, brand, category and top SKUs, with last year's figures",
+                 "params": "since, until (YYYY-MM-DD, default the last 30 days), store"},
                 {"path": "/v1/customers", "scope": "customers", "returns": "customers",
                  "params": "q, email, " + paging},
                 {"path": "/v1/customers/{customer_key}", "scope": "customers",
@@ -3088,6 +3708,52 @@ def layer_query(db, cfg, scopes, parts, query, max_limit, layer):
         rows, nxt = page_of(rows, limit, lambda r: r["sale_key"])
         data = [s for s in (sale_out(r, scopes, cfg, layer, db) for r in rows) if s]
         return 200, {"data": data, "next_cursor": nxt}
+
+    if resource == "transactions":
+        if not need("sales"):
+            return 403, {"error": "this key does not have the sales scope"}
+        if ident:
+            api_params(query, {"layer"})
+            row = db.execute("SELECT * FROM transactions WHERE sale_key = ?", (ident,)).fetchone() \
+                if has_transactions(db) else None
+            return (200, {"data": transaction_out(db, row, staff=False)}) if row else (404, {"error": "not found"})
+        q = api_params(query, lists | {"since", "until", "store", "kind", "customer_key"})
+        if not has_transactions(db):
+            return 200, {"data": [], "next_cursor": None}
+        where, args = ["1=1"], []
+        if p_day(q, "since"):
+            where.append("day >= ?"); args.append(q["since"])
+        if p_day(q, "until"):
+            where.append("day <= ?"); args.append(q["until"])
+        if q.get("store"):
+            where.append("store_id = ?"); args.append(q["store"])
+        if q.get("kind"):
+            kinds = sorted(set(TX_KINDS.values()) | {"charge", "other"})
+            where.append("sale_key IN (SELECT sale_key FROM transaction_lines WHERE kind = ? AND voided = 0)")
+            args.append(p_choice(q, "kind", kinds, None))
+        if q.get("customer_key"):
+            where.append("customer_key = ?"); args.append(q["customer_key"])
+        if p_time(q, "updated_since"):
+            where.append("updated_at >= ?"); args.append(p_time(q, "updated_since"))
+        if q.get("cursor"):
+            where.append("sale_key > ?"); args.append(q["cursor"])
+        limit = p_limit(q, max_limit)
+        rows = db.execute(f"SELECT * FROM transactions WHERE {' AND '.join(where)} ORDER BY sale_key LIMIT ?",
+                          args + [limit + 1]).fetchall()
+        rows, nxt = page_of(rows, limit, lambda r: r["sale_key"])
+        return 200, {"data": [transaction_out(db, r, staff=False) for r in rows], "next_cursor": nxt}
+
+    if resource == "reports" and ident == "sales":
+        if not need("sales"):
+            return 403, {"error": "this key does not have the sales scope"}
+        q = api_params(query, {"since", "until", "store", "layer"})
+        try:
+            rep = sales_report(db, cfg, p_day(q, "since"), p_day(q, "until"), q.get("store") or None)
+        except ValueError as e:
+            raise BadRequest(str(e))
+        for r in rep.get("by_staff", []):  # staff are counted, not named, outside the interface
+            r.pop("name", None)
+        return 200, {"data": rep}
 
     if resource == "customers":
         if not need("customers"):

@@ -8,10 +8,10 @@ Not affiliated with or endorsed by the makers of The Edge.
 
 ## What it does
 
-1. Watches a folder for the JSON files EDT uploads (`*ItemList.json`, `*CustomerList.json`, full or incremental).
+1. Watches a folder for the JSON files EDT uploads (`*ItemList.json`, `*CustomerList.json` and `*Transaction.json`, full or incremental).
 2. Keeps a SQLite database of pieces, customers and sales, so it knows what changed since the last file.
 3. Pushes changes to your destinations as events (`sale`, `stock`, `item`, `customer`), with retries. A destination is a webhook or a small Python plugin you write.
-4. Serves a web interface for inventory, sales, customers and settings.
+4. Serves a web interface for sales reports, inventory, sales, customers and settings. With transaction files it shows net sales by day or month, by store, staff, brand and category, top sellers, services and the average sale, against the year before.
 5. Serves a read-only data API with three layers: bronze (what Edge sent), silver (cleaned) and gold (silver plus your own rules).
 
 ## Quick start (5 minutes, on a laptop)

@@ -87,6 +87,8 @@ sudo -u edt sqlite3 -readonly /srv/edt/data/edt.db "SELECT * FROM skus LIMIT 5"
 | `sale_lines` | Piece sold or on layaway |
 | `customer_list` | Customer, with number of sales and total spent |
 | `changes` (a table) | Change to a piece, with the time |
+| `transactions` (a table) | Transaction from Edge: date, store, customer |
+| `transaction_lines` (a table) | Line of a transaction: type, kind, piece, amount, staff, voided |
 
 The tables underneath are `items`, `customers`, `sales`, `outbox` (deliveries), `files`, `meta` and `api_keys`. Do not write to the database while the services run.
 

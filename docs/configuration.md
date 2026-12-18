@@ -28,6 +28,7 @@ Settings are merged one level deep. A top-level key in your file replaces the de
 | `db_key_env` | string | `""` | Turns on database encryption. Names the environment variable that holds the key. See [encrypting the database](#encrypting-the-database). |
 | `phone_country_code` | string | `"1"` | Used by silver to write phone numbers as `+14165550100`. `"1"` applies North American rules. Another code, like `"44"`, is added in front of numbers that have none. |
 | `gold_rules` | list | `[]` | Your own corrections for the gold API layer. See [gold rules](#gold-rules). |
+| `store_names` | object | `{}` | Names for Edge store numbers on the Reports and Sales pages, like `{"1": "Main Street"}`. A store with no name shows as `Store 1`. |
 | `ui` | object | see below | The web interface. |
 | `api` | object | see below | The data API. |
 | `destinations` | list | `[]` in code, one example webhook in `init` | Where events go. See [destinations](#destinations). Every destination needs a unique `name`. |
