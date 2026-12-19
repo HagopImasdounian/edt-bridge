@@ -2429,6 +2429,42 @@ class TestSalesFromTransactions(unittest.TestCase):
         self.send(env, [tx("001-S5001", "Shipping Charge", 25, cust="001-1001")])
         self.assertEqual(self.queued(env, "001-S5001"), before)
 
+    def special_order_env(self, since):
+        env = self.env(special_orders_placed_since=since)
+        env.ingest(items=base_items() + [
+            item("001-SO-OLD", status="-", ItemInventoryType="O", ItemDateEntered="2026-12-03T23:30:00"),
+            item("001-SO-NEW", status="-", ItemInventoryType="O", ItemDateEntered="2026-12-04T00:10:00")])
+        self.send(env, [tx("001-S9100", "Special Order Pickup", 1200, item="001-SO-OLD", date="2026-12-10T10:00:00"),
+                        tx("001-S9101", "Special Order Pickup", 800, item="001-SO-NEW", date="2026-12-10T11:00:00"),
+                        tx("001-S9102", "Special Order Pickup", 600, item="001-UNLINKED", date="2026-12-10T12:00:00"),
+                        tx("001-S9103", "Item Sold", 75, item="001-Z9", date="2026-12-10T13:00:00", desc="Fake Chain"),
+                        tx("001-S9103", "Special Order Pickup", 1200, item="001-SO-OLD", date="2026-12-10T13:00:00"),
+                        tx("001-S9104", "Voided: Special Order Pickup", 1200, item="001-SO-OLD",
+                           date="2026-12-10T14:00:00")])
+        return env
+
+    def test_special_orders_placed_before_the_cutoff_are_skipped(self):
+        env = self.special_order_env("2026-12-04")
+        self.assertIsNone(self.sale(env, "001-S9100"))                # placed Dec 3, local time
+        self.assertEqual(self.queued(env, "001-S9100"), [])
+        self.assertEqual(self.sale(env, "001-S9101")["total"], 800)   # placed Dec 4, local time
+        self.assertEqual(len(self.queued(env, "001-S9101")), 1)
+        self.assertIsNone(self.sale(env, "001-S9102"))                # no piece, no order date: skipped
+        mixed = self.sale(env, "001-S9103")                           # the plain piece still goes out
+        self.assertEqual((mixed["total"], [i["name"] for i in mixed["items"]]), (75, ["Fake Chain"]))
+        self.assertEqual(self.queued(env, "001-S9104"), [])           # a void of a skipped order cancels nothing
+
+    def test_special_orders_all_sent_when_the_setting_is_empty(self):
+        env = self.special_order_env("")
+        for key in ("001-S9100", "001-S9101", "001-S9102"):
+            self.assertEqual(len(self.queued(env, key)), 1, key)
+        self.assertEqual(self.sale(env, "001-S9103")["total"], 1275)
+
+    def test_special_orders_cutoff_must_be_a_date(self):
+        with self.assertRaises(SystemExit):
+            Env(self._tmp.name, special_orders_placed_since="Dec 4")
+        self.assertEqual(eb.EXAMPLE_CONFIG["special_orders_placed_since"], "")
+
     def test_a_layaway_pickup_not_tied_to_a_known_layaway_is_not_a_new_sale(self):
         env = self.env()
         self.send(env, [tx("001-S9010", "Layaway Pickup", 300, item="001-UNKNOWN", cust="001-1002")])

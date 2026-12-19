@@ -129,6 +129,9 @@ The file is readable by the bridge user only. It rotates at 5 MB and keeps five 
 | Any file as soon as it is processed | When `retention_days` is `0`. Files already in `failed/` are then kept until you delete them. |
 | Other files in the inbox, such as item photos or test uploads | Older than `retention_days`, or one day if that is smaller |
 | Delivered events in the database's outbox | Older than `retention_days`, or one day if that is smaller |
+| Edge's customer files, with [`minimise`](configuration.md#keeping-less-customer-data) on | As soon as they are read. Other files still follow `retention_days`. |
+| A customer's street, city, dates and notes, with `minimise` on | Never stored |
+| A customer's email, phone and last name, with `minimise` on | Kept only as hashes `minimise.raw_days` after a destination acknowledged them |
 | Other records in the database (pieces, customers, sales, history, failed deliveries) | Never |
 | `api_audit.log` | Rotated at 5 MB, five old files kept |
 | Social security numbers | Never stored. Dropped as a file is read, and taken out of the copies kept in `completed/` and `failed/`. In a file that is not valid JSON they are blanked in the text. A file over `max_file_mb` is kept as uploaded. |

@@ -21,12 +21,14 @@ Settings are merged one level deep. A top-level key in your file replaces the de
 | `retention_days` | integer | `30` | How long processed files are kept. `0` deletes a file as soon as it is processed. See [operations](operations.md#retention-what-is-deleted-and-when). |
 | `sales_lookback_days` | integer | `30` | Sales older than this are stored but no `sale` event is sent. This stops a first full import from flooding your destinations with history. `0` sends every sale. |
 | `sales_from_transactions` | boolean | `false` | Build `sale` events from Edge's transaction files when they have the sale. See [Sales from transactions](#sales-from-transactions). |
+| `special_orders_placed_since` | date or empty | `""` | With `sales_from_transactions` on, leave out special order pickups for orders placed before this day (`YYYY-MM-DD`, store time). Empty sends them all. See [Sales from transactions](#sales-from-transactions). |
 | `settle_seconds` | integer | `30` | A file must be this many seconds old before it is read. Stops the bridge reading a half-uploaded file. |
 | `poll_seconds` | integer | `60` | How long `watch` sleeps between passes. |
 | `exclude_item_prefixes` | list of strings | `[]` | Pieces whose item key starts with one of these are marked `excluded`, not `available`. |
 | `sku_fields` | list of strings | `["ItemMetaBaseSKU", "ItemVendStyleCode", "ItemStyle"]` | Edge fields that make the SKU, in order. The first one filled in wins. Change it and the bridge regroups every piece on the next pass. Run `fields` to choose. |
 | `heartbeat_url` | string | `""` | A URL the bridge requests with GET after a pass in which every delivery succeeded. Point a monitoring service at it to learn when the bridge stops. |
 | `db_key_env` | string | `""` | Turns on database encryption. Names the environment variable that holds the key. See [encrypting the database](#encrypting-the-database). |
+| `minimise` | object | `{"enabled": false, ...}` | Keeps less of each customer. Off by default. See [keeping less customer data](#keeping-less-customer-data). |
 | `phone_country_code` | string | `"1"` | Used by silver to write phone numbers as `+14165550100`. `"1"` applies North American rules. Another code, like `"44"`, is added in front of numbers that have none. |
 | `gold_rules` | list | `[]` | Your own corrections for the gold API layer. See [gold rules](#gold-rules). |
 | `store_names` | object | `{}` | Names for Edge store numbers on the Reports and Sales pages, like `{"1": "Main Street"}`. A store with no name shows as `Store 1`. |
@@ -317,6 +319,78 @@ Example:
 
 With these rules, `layer=gold` returns `Omega` for pieces Edge calls `Omgea`. It leaves out repair jobs and customers with a staff address. Silver and bronze still show everything.
 
+## Keeping less customer data
+
+Off by default. Nothing changes until `minimise.enabled` is `true`.
+
+```json
+"minimise": {"enabled": true, "raw_days": 7, "idle_days": 0, "last_name": "until_sent"}
+```
+
+| Key | Default | What it does |
+|---|---|---|
+| `minimise.enabled` | `false` | Turns it on. Only `true` counts. |
+| `minimise.raw_days` | `7` | How long email, phone and last name stay readable after a destination has acknowledged them. Delivered events are removed from the outbox after the same number of days, if that is sooner than `retention_days`. |
+| `minimise.idle_days` | `0` | `0` keeps a customer no destination has received as it is. A number reduces such a customer too, once Edge has not sent the record for that many days. Read the warning below first. |
+| `minimise.last_name` | `until_sent` | `until_sent` keeps the full last name until a destination has it. `initial` keeps only the initial from the moment the record arrives, and destinations never receive the last name. |
+
+What is kept, and when:
+
+| Detail | When the record arrives | After a destination acknowledged it and `raw_days` passed |
+|---|---|---|
+| Street, second address line | Never stored | Never stored |
+| City | Hash only | Hash only |
+| Birth date, anniversary, spouse, notes, licence number, tax number, picture, every other Edge field | Never stored | Never stored |
+| Province or state, country, postal code | Readable | Readable |
+| First name | Readable | Readable |
+| Last name | Readable (or initial, with `last_name: initial`), and hash | Initial and hash |
+| Email, phone | Readable, and hash | Hash only |
+| Company | Readable | Gone |
+| Marketing consent flags (`EmailSendPromo`, `PhoneDoNotContact`) | Kept | Kept |
+| Edge's customer file | Deleted as soon as it is read | |
+
+Why it works this way:
+
+- **Edge does not send a customer with every sale.** It sends a customer only when the record changes. A sale often arrives for a customer whose record came weeks or years earlier, and the bridge fills in the name, email and phone from its own copy. So the bridge cannot trim a customer until the destination holds those details itself.
+- **A destination "holds" a customer** once it has answered 2xx to a `sale` event that carried the email, the phone or the full name, or to a `customer` event. `raw_days` later the bridge keeps only the minimal record, and cuts the same details out of the sales it has stored for that customer.
+- **A later sale for that customer** goes out with `customer.key`, `first_name`, `last_initial`, `minimal: true` and `ids` (the hashes). There is no `last_name`, `email` or `phone` in it. The destination matches on the key, or on the hashes, and keeps what it already has. Check that your destination does this before you turn `minimise` on: one that overwrites its own record with whatever arrives would lose the email.
+- **A sale is never sent again only because its customer was trimmed.** While `minimise` is on, a sale counts as changed when its pieces, amounts, date, status or customer key change.
+- **If Edge sends the customer again** with a new email, phone or name, the record is readable again until a destination has acknowledged the new details.
+- **`idle_days` has a cost.** A customer trimmed this way has never been sent anywhere. If they buy later and Edge does not send their record again first, the sale reaches the destination with hashes only. Leave it at `0` unless your destination can match on hashes alone.
+
+The hashes in `ids` are SHA-256, lower-case hex, of the normalised value, as Meta and Google ask for customer matching:
+
+| Name | Value that is hashed |
+|---|---|
+| `em` | Each email, trimmed and lower-cased |
+| `em_canon` | The same, and for `gmail.com` and `googlemail.com` without dots or anything after a `+`, as `...@gmail.com` |
+| `ph` | Each phone as digits with the country code, no `+` (`14165550100`) |
+| `ph_e164` | Each phone as `+14165550100` |
+| `fn`, `ln` | First and last name, trimmed and lower-cased |
+| `ct` | Each city, lower-cased, letters only |
+
+Province or state, country and postal code stay readable, so hash them when you send them.
+
+A hash cannot be turned back into the value. But there are few enough phone numbers that someone holding the hashes could try them all, and a known email can be checked against them. Treat the hashes as personal data, and [encrypt the database](#encrypting-the-database) as well. Encryption can be undone with the key. Hashing cannot be undone at all. That is why the details nobody needs to read again are hashed, and everything else is encrypted.
+
+What changes in the interface and the API for a minimal customer:
+
+- The name shows as first name and last initial. Email, phone and company are empty. The customer page no longer lists Edge's other fields.
+- Search still finds them by a whole email, a whole phone number or a whole last name, through the hashes. A part of a last name or email no longer matches.
+- `/v1/customers` returns `"stored": "minimal"` (or `"trimmed"`), empty `emails` and `phones`, and no `no_contact` issue. `email=` still finds them. `duplicate_email` is still worked out, by hash.
+- Gold rules that match on last name, company or email no longer apply to them.
+- `layer=bronze` returns the trimmed record, not Edge's original.
+
+Turning it on for a database that already holds customers:
+
+1. Stop the services and take a backup.
+2. Set `minimise.enabled` to `true`.
+3. `edt_bridge.py minimise` prints what would change, as counts. Nothing is changed.
+4. `edt_bridge.py minimise --yes` does it: trims every customer, reduces the ones a destination already holds, brings stored sales in line, deletes the customer files kept in `completed/`, and rebuilds the database file so nothing trimmed is left in unused pages.
+5. Start the services. Delete older backups and snapshots, which still hold the full records.
+
+This cannot be undone from the bridge. To get full records back, set `enabled` to `false` and have Edge send a full customer file (`DoAllCustomers`): with minimising off, a trimmed record is stored in full again when Edge sends it.
+
 ## Encrypting the database
 
 Off by default. Turn it on and the whole database file is encrypted with AES-256 (SQLCipher). Nothing else changes: the interface, the API, the views and the commands work the same.
@@ -350,3 +424,4 @@ With `sales_from_transactions` on, a sale that Edge's transaction files hold is 
 - A sale is cancelled only when Edge voided every piece on it.
 - A layaway pickup the bridge cannot tie to a piece of that sale is not sent as a new sale. The layaway was sent when it started.
 - A sale the transaction files do not hold is built from the item files, as before.
+- `special_orders_placed_since` leaves out special order pickups for orders placed before that day. Use it when those orders were already booked somewhere else at order time. Edge sends no line for the order itself, so the order date is the piece's `ItemDateEntered`. A pickup the bridge cannot tie to a piece has no known order date and is left out too. A sale that holds only such pickups is not sent, and a void of one cancels nothing. Other pieces on the same sale still go out.
