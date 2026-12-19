@@ -176,6 +176,7 @@ EXAMPLE_CONFIG = {
     "currency": "CAD",
     "retention_days": 30,
     "sales_lookback_days": 30,
+    "sales_from_transactions": False,
     "settle_seconds": 30,
     "poll_seconds": 60,
     "exclude_item_prefixes": [],
@@ -633,6 +634,103 @@ def sale_item(item_key, sku, d):
 
 
 def build_sale(db, cfg, sale_key):
+    """One sale, ready to send. With sales_from_transactions on, Edge's transaction lines
+    decide which pieces the sale holds and what each sold for; the item files only add
+    detail. Otherwise the sale is built from the item files alone."""
+    if cfg.get("sales_from_transactions"):
+        # Only when Edge's lines say something about pieces: a layaway with just a deposit
+        # so far has no piece line yet, and must not read as an empty sale.
+        tx = db.execute(f"SELECT 1 FROM transaction_lines WHERE sale_key=? AND kind IN {SQL_PIECE} LIMIT 1",
+                        (sale_key,)).fetchone() if has_transactions(db) else None
+        if tx:
+            return build_sale_from_transactions(db, cfg, sale_key)
+    return build_sale_from_items(db, cfg, sale_key)
+
+
+def sale_customer(db, cust_key):
+    if not cust_key:
+        return None
+    customer = {"key": cust_key}
+    row = db.execute("SELECT data FROM customers WHERE customer_key=?", (cust_key,)).fetchone()
+    if row:
+        c = customer_event(cust_key, json.loads(row["data"]))
+        customer.update({
+            "first_name": c["first_name"], "last_name": c["last_name"],
+            "email": c["emails"][0] if c["emails"] else None,
+            "phone": c["phones"][0] if c["phones"] else None,
+        })
+    return customer
+
+
+def build_sale_from_transactions(db, cfg, sale_key):
+    """A sale from Edge's transaction lines. Each piece line that was not voided is one piece,
+    at the amount the line says. Returns are left out: they are their own transactions.
+    The date, layaway link and piece detail come from the item files where they have them,
+    so a sale already sent keeps its date."""
+    head = db.execute("SELECT sale_date, store_id, customer_key FROM transactions WHERE sale_key=?",
+                      (sale_key,)).fetchone()
+    all_lines = db.execute(f"SELECT line_no, kind, voided, item_key, piece_key, amount, description "
+                           f"FROM transaction_lines WHERE sale_key=? AND kind IN {SQL_PIECE} ORDER BY line_no",
+                           (sale_key,)).fetchall()
+    lines = [l for l in all_lines if not l["voided"]]
+    if not head or not lines:
+        # Cancelled only when Edge voided its pieces; anything else keeps what the item files say.
+        return None if head and all_lines else items_or_as_sent(db, cfg, sale_key)
+    known = {r["item_key"]: r for r in db.execute(
+        "SELECT item_key, state, sale_key, sku, data FROM items WHERE sale_key=? OR item_key IN "
+        f"({marks([l['piece_key'] or '' for l in lines])})",
+        [sale_key] + [l["piece_key"] or "" for l in lines]).fetchall()}
+    in_sale = sorted((r for r in known.values() if r["state"] in ("sold", "layaway") and r["sale_key"] == sale_key),
+                     key=lambda r: r["item_key"])
+    first = json.loads(in_sale[0]["data"]) if in_sale else {}
+    # A layaway is sent when it starts, from the item files. A pickup the bridge cannot tie to
+    # a piece of this sale may be the end of a layaway sent under another number: leave it out.
+    if not db.execute("SELECT 1 FROM sales WHERE sale_key=?", (sale_key,)).fetchone():
+        ours = {r["item_key"] for r in in_sale}
+        lines = [l for l in lines if l["kind"] != "layaway" or l["piece_key"] in ours]
+        if not lines:
+            return None
+    items, total, tax = [], 0.0, 0.0
+    for l in lines:
+        price = l["amount"] or 0.0
+        r = known.get(l["piece_key"]) if l["piece_key"] else None
+        if r:
+            line = sale_item(r["item_key"], r["sku"], json.loads(r["data"]))
+            line["price"] = price
+            line["discount"] = discount_of(line["retail_price"], price)
+        else:
+            line = {"item_key": l["item_key"] or f"{sale_key}#{l['line_no']}", "sku": None,
+                    "name": l["description"] or None, "price": price, "tax": 0.0,
+                    "store_id": head["store_id"]}
+        total += price
+        tax += line.get("tax") or 0.0
+        items.append(line)
+    layaway = any(l["kind"] == "layaway" for l in lines) or any(r["state"] == "layaway" for r in in_sale)
+    return {
+        "sale_key": sale_key,
+        "status": "completed",
+        "type": "layaway" if layaway else "sale",
+        "date": edge_date(first.get("ItemSaleDate") or head["sale_date"], cfg["timezone"]),
+        "total": round(total, 2),  # before tax
+        "tax": round(tax, 2),
+        "currency": cfg["currency"],
+        "store_id": first.get("ItemStoreId") or head["store_id"],
+        "orig_sale_key": first.get("ItemOrigSaleKey") or None,
+        "customer": sale_customer(db, first.get("ItemSaleCustKey") or head["customer_key"]),
+        "items": items,
+    }
+
+
+def items_or_as_sent(db, cfg, sale_key):
+    """What the item files say, or the sale as last stored when they no longer hold it."""
+    sale = build_sale_from_items(db, cfg, sale_key)
+    if sale is None:
+        prev = db.execute("SELECT payload FROM sales WHERE sale_key=?", (sale_key,)).fetchone()
+        sale = json.loads(prev[0]) if prev else None
+    return sale
+
+
+def build_sale_from_items(db, cfg, sale_key):
     """Group every sold or layaway item that shares a sale key into one sale."""
     rows = db.execute("SELECT item_key, state, sku, data FROM items "
                       "WHERE sale_key=? AND state IN ('sold','layaway') ORDER BY item_key",
@@ -646,18 +744,7 @@ def build_sale(db, cfg, sale_key):
         total += line["price"]
         tax += line["tax"]
         items.append(line)
-    customer = None
-    cust_key = first.get("ItemSaleCustKey")
-    if cust_key:
-        customer = {"key": cust_key}
-        row = db.execute("SELECT data FROM customers WHERE customer_key=?", (cust_key,)).fetchone()
-        if row:
-            c = customer_event(cust_key, json.loads(row["data"]))
-            customer.update({
-                "first_name": c["first_name"], "last_name": c["last_name"],
-                "email": c["emails"][0] if c["emails"] else None,
-                "phone": c["phones"][0] if c["phones"] else None,
-            })
+    customer = sale_customer(db, first.get("ItemSaleCustKey"))
     return {
         "sale_key": sale_key,
         "status": "completed",
@@ -749,11 +836,11 @@ def process_items(db, cfg, records):
         for s in (sku, prev["sku"] if prev else None):
             if s:
                 skus.add(s)
+    link_transactions(db, sale_keys)
     for sale_key in sorted(sale_keys):
         emit_sale(db, cfg, sale_key)
     for sku in sorted(skus):
         emit_stock(db, cfg, sku)
-    link_transactions(db, sale_keys)
     return changed
 
 
@@ -971,8 +1058,8 @@ def tx_line(r, key, n):
 
 def process_transactions(db, cfg, records):
     """Store the lines of every sale in the file. Edge sends all of a sale's lines together,
-    so the lines a file holds for a sale replace the ones stored. Nothing is sent to
-    destinations: sale events still come from the item files."""
+    so the lines a file holds for a sale replace the ones stored. With sales_from_transactions
+    on, each changed sale is sent again (subject to sales_lookback_days); off, nothing is sent."""
     sales = {}
     for rec in records:
         r = unwrap(rec)
@@ -999,6 +1086,13 @@ def process_transactions(db, cfg, records):
         touched.append(key)
         changed += 1
     link_transactions(db, touched)
+    if cfg.get("sales_from_transactions"):
+        # Only a transaction with a piece on it speaks for a sale. Shipping or a note is
+        # often rung up on its own sale number, and must not rebuild or cancel anything.
+        for key in touched:
+            if db.execute(f"SELECT 1 FROM transaction_lines WHERE sale_key=? AND kind IN {SQL_PIECE} LIMIT 1",
+                          (key,)).fetchone():
+                emit_sale(db, cfg, key)
     return changed
 
 

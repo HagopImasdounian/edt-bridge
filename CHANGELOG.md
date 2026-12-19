@@ -5,6 +5,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 ## [Unreleased]
 
 ### Added
+- `sales_from_transactions` (off by default): `sale` events come from Edge's transaction lines when they have the sale. This adds sales the item files missed and corrects totals, under the same `sale_key`.
 
 - Transactions. The bridge now reads the `*Transaction.json` files Edge Data Transfer sends when Upload Transactions is on, full and incremental: every line of every sale, including returns, voids, layaway and special order pickups, repairs, gift certificates, trade-ins, shipping and other charges, with the staff member who rang it up. A sale's lines in a new file replace the stored ones. Transactions are stored only: they send nothing to destinations, which still hear about sales from the item files.
 - Each transaction line is matched to the piece the bridge holds, so reports can show its brand and category.

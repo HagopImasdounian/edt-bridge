@@ -1044,7 +1044,8 @@ class TestApiLocal(ApiTestCase):
         self.assertTrue(s["date"].startswith("2026-11-05"))
         self.assertEqual(s["customer"]["email"], "priya.patel@example.com")   # cleaned
         self.assertEqual(s["customer"]["phone"], "+14165550104")
-        self.assertEqual(s["customer"]["first_name"], "Priya")
+        self.assertEqual(s["customer"]["key"], "001-1004")
+        self.assertTrue(s["customer"]["email"])
         self.assertEqual(self.ok("/v1/sales/001-S5001")["data"]["total"], 8000.0)
         self.assertEqual(self.get("/v1/sales/nope")[0], 404)
 
@@ -2305,3 +2306,131 @@ class TestTransactions(unittest.TestCase):
             self.assertEqual((status, body["data"]), (200, []))
         finally:
             db.close()
+
+
+class TestSalesFromTransactions(unittest.TestCase):
+    """sales_from_transactions: Edge's transaction lines decide what a sale holds."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+
+    def env(self, on=True, **over):
+        env = Env(self._tmp.name, sales_from_transactions=on,
+                  destinations=[{"name": "hook", "url": "http://127.0.0.1:9/x"}], **over)
+        env.ingest()
+        return env
+
+    def sale(self, env, key):
+        db = env.db()
+        try:
+            row = db.execute("SELECT payload FROM sales WHERE sale_key=?", (key,)).fetchone()
+            return json.loads(row[0]) if row else None
+        finally:
+            db.close()
+
+    def queued(self, env, key):
+        db = env.db()
+        try:
+            return [json.loads(r[0]) for r in db.execute(
+                "SELECT payload FROM outbox WHERE event='sale' AND key=? ORDER BY id", (key,))]
+        finally:
+            db.close()
+
+    def send(self, env, lines, name="2-Transaction.json"):
+        env.write(name, {"TransactionLines": lines})
+        eb.run_once(env.cfg)
+
+    def test_off_by_default_nothing_changes(self):
+        env = self.env(on=False)
+        before = self.sale(env, "001-S5000")
+        self.send(env, [tx("001-S5000", "Item Sold", 1000, item="001-T-0010"),
+                        tx("001-S5000", "Item Sold", 500, item="001-I011"),
+                        tx("001-S5000", "Item Sold", 250, item="001-MISSING"),
+                        tx("001-S9000", "Item Sold", 75)])
+        self.assertEqual(self.sale(env, "001-S5000"), before)
+        self.assertIsNone(self.sale(env, "001-S9000"))
+        self.assertEqual(len(self.queued(env, "001-S5000")), 1)   # only the one from the item file
+
+    def test_a_piece_the_item_file_missed_corrects_the_sale(self):
+        env = self.env()
+        self.send(env, [tx("001-S5000", "Item Sold", 1000, item="001-T-0010"),
+                        tx("001-S5000", "Item Sold", 500, item="001-I011"),
+                        tx("001-S5000", "Item Sold", 250, item="001-MISSING", desc="Fake Ring")])
+        s = self.sale(env, "001-S5000")
+        self.assertEqual(s["total"], 1750)
+        self.assertEqual(len(s["items"]), 3)
+        self.assertEqual(s["date"], eb.edge_date("2026-11-05T10:00:00", "America/Toronto"))  # unchanged
+        self.assertEqual(s["customer"]["key"], "001-1004")
+        self.assertTrue(s["customer"]["email"])
+        by_key = {i["item_key"]: i for i in s["items"]}
+        self.assertEqual(by_key["001-I010"]["sku"], "OM-100")        # linked: detail from the item file
+        self.assertEqual(by_key["001-MISSING"]["name"], "Fake Ring")  # not linked: from the line
+        sent = self.queued(env, "001-S5000")
+        self.assertEqual(sent[-1]["total"], 1750)                   # sent again under the same sale key
+        self.assertEqual({p["sale_key"] for p in sent}, {"001-S5000"})
+
+    def test_a_sale_only_in_transactions_is_sent_with_the_customer(self):
+        env = self.env()
+        self.send(env, [tx("001-S9000", "Item Sold", 75, item="001-Z1", cust="001-1001", desc="Fake Chain"),
+                        tx("001-S9000", "Repair Pickup", 40, cust="001-1001"),
+                        tx("001-S9000", "Voided: Item Sold", 999, item="001-Z2", cust="001-1001")])
+        s = self.sale(env, "001-S9000")
+        self.assertEqual((s["total"], s["type"], s["status"]), (75, "sale", "completed"))
+        self.assertEqual([i["name"] for i in s["items"]], ["Fake Chain"])
+        self.assertEqual((s["customer"]["key"], s["customer"]["first_name"]), ("001-1001", "JANE"))
+        self.assertTrue(s["customer"]["email"] and s["customer"]["phone"])
+        self.assertEqual(s["store_id"], "1")
+        self.assertEqual(len(self.queued(env, "001-S9000")), 1)
+
+    def test_old_sales_are_stored_not_sent(self):
+        env = self.env(sales_lookback_days=2)
+        self.send(env, [tx("001-S9001", "Item Sold", 75, date="2020-01-01T10:00:00")])
+        self.assertEqual(self.sale(env, "001-S9001")["total"], 75)
+        self.assertEqual(self.queued(env, "001-S9001"), [])
+
+    def test_returns_services_and_gift_certificates_are_not_sales(self):
+        env = self.env()
+        self.send(env, [tx("001-S9002", "Item Returned", -500, item="001-I011"),
+                        tx("002-S9003", "Gift Certificate Purchase", 250),
+                        tx("002-S9003", "Shipping Charge", 25)])
+        self.assertIsNone(self.sale(env, "001-S9002"))
+        self.assertIsNone(self.sale(env, "002-S9003"))
+
+    def test_a_layaway_with_only_a_deposit_keeps_its_item_sale(self):
+        env = self.env()
+        before = self.sale(env, "001-S5002")
+        self.assertEqual(before["type"], "layaway")
+        self.send(env, [tx("001-S5002", "Misc Charge: Unknown", 100, cust="001-1002")])
+        self.assertEqual(self.sale(env, "001-S5002"), before)
+        self.assertEqual([p["status"] for p in self.queued(env, "001-S5002")], ["completed"])
+
+    def test_a_voided_sale_is_cancelled(self):
+        env = self.env()
+        self.send(env, [tx("001-S5001", "Voided: Item Sold", 8000, item="001-NEW-12", cust="001-1001")])
+        self.assertEqual(self.queued(env, "001-S5001")[-1]["status"], "cancelled")
+
+    def test_a_layaway_pickup_keeps_the_layaway(self):
+        env = self.env()
+        self.send(env, [tx("001-S5002", "Layaway Pickup", 300, item="001-I013", cust="001-1002",
+                           date="2026-12-01T10:00:00")])
+        s = self.sale(env, "001-S5002")
+        self.assertEqual((s["type"], s["total"]), ("layaway", 300))
+        self.assertEqual(s["date"], eb.edge_date("2026-11-07T12:00:00", "America/Toronto"))  # deposit date kept
+        self.assertEqual(len(self.queued(env, "001-S5002")), 1)   # nothing changed, nothing re-sent
+
+    def test_a_shipping_only_transaction_never_cancels_a_sale(self):
+        env = self.env()
+        # the item file moves the piece out of the sale, as Edge does when shipping is rung up apart
+        items = [i for i in base_items() if i["Key"] != "001-I012"]
+        moved = item("001-I012", "ItemVendStyleCode", "IW-300", vendor="IWC", status="I")
+        env.ingest(items=items + [moved])
+        before = self.queued(env, "001-S5001")
+        self.send(env, [tx("001-S5001", "Shipping Charge", 25, cust="001-1001")])
+        self.assertEqual(self.queued(env, "001-S5001"), before)
+
+    def test_a_layaway_pickup_not_tied_to_a_known_layaway_is_not_a_new_sale(self):
+        env = self.env()
+        self.send(env, [tx("001-S9010", "Layaway Pickup", 300, item="001-UNKNOWN", cust="001-1002")])
+        self.assertIsNone(self.sale(env, "001-S9010"))
+        self.assertEqual(self.queued(env, "001-S9010"), [])

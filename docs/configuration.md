@@ -20,6 +20,7 @@ Settings are merged one level deep. A top-level key in your file replaces the de
 | `currency` | string | `CAD` | Three-letter code put on every sale event and API sale. |
 | `retention_days` | integer | `30` | How long processed files are kept. `0` deletes a file as soon as it is processed. See [operations](operations.md#retention-what-is-deleted-and-when). |
 | `sales_lookback_days` | integer | `30` | Sales older than this are stored but no `sale` event is sent. This stops a first full import from flooding your destinations with history. `0` sends every sale. |
+| `sales_from_transactions` | boolean | `false` | Build `sale` events from Edge's transaction files when they have the sale. See [Sales from transactions](#sales-from-transactions). |
 | `settle_seconds` | integer | `30` | A file must be this many seconds old before it is read. Stops the bridge reading a half-uploaded file. |
 | `poll_seconds` | integer | `60` | How long `watch` sleeps between passes. |
 | `exclude_item_prefixes` | list of strings | `[]` | Pieces whose item key starts with one of these are marked `excluded`, not `available`. |
@@ -335,3 +336,17 @@ What to know:
 - The key is on the same server as the database. Encryption protects a copied database file, a backup and a disk snapshot. It does not protect a server someone has already taken over.
 - Processed Edge files in `completed/` and `failed/` are not encrypted. Set `retention_days` to `0` so they are deleted as soon as they are read.
 - A backup made with the steps in [operations](operations.md) must use the same package and key, or copy the encrypted `edt.db` file itself while the services are stopped.
+
+## Sales from transactions
+
+With `sales_from_transactions` on, a sale that Edge's transaction files hold is built from them:
+
+- Each piece line that was not voided is one piece, at the amount on the line. These are Item Sold, Layaway Pickup, Special Order Pickup and Custom Pickup.
+- Detail comes from the item files where the line is linked to a piece: SKU, name, brand and serial. The sale's date, layaway link and customer also come from there, so a sale already sent keeps its date.
+- A piece the item files never had is sent with the line's key and description.
+- The sale is sent again under the same `sale_key` when its lines change. `sales_lookback_days` still applies.
+- Returns, repairs, gift certificates, shipping and charges are not sales.
+- A transaction with no piece line, such as shipping rung up on its own, changes nothing.
+- A sale is cancelled only when Edge voided every piece on it.
+- A layaway pickup the bridge cannot tie to a piece of that sale is not sent as a new sale. The layaway was sent when it started.
+- A sale the transaction files do not hold is built from the item files, as before.
