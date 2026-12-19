@@ -2380,7 +2380,7 @@ class TestSalesFromTransactions(unittest.TestCase):
         self.assertEqual([i["name"] for i in s["items"]], ["Fake Chain"])
         self.assertEqual((s["customer"]["key"], s["customer"]["first_name"]), ("001-1001", "JANE"))
         self.assertTrue(s["customer"]["email"] and s["customer"]["phone"])
-        self.assertEqual(s["store_id"], "1")
+        self.assertEqual(s["store_id"], 1)                           # a number, as the item files give it
         self.assertEqual(len(self.queued(env, "001-S9000")), 1)
 
     def test_old_sales_are_stored_not_sent(self):
@@ -2429,34 +2429,82 @@ class TestSalesFromTransactions(unittest.TestCase):
         self.send(env, [tx("001-S5001", "Shipping Charge", 25, cust="001-1001")])
         self.assertEqual(self.queued(env, "001-S5001"), before)
 
+    @staticmethod
+    def neighbours(numbers, date):
+        """Other sales rung up at store 1 under these sale numbers, on this day (repairs: not sales)."""
+        return [tx("001-%05d" % n, "Repair Pickup", 10, date=date) for n in numbers]
+
     def special_order_env(self, since):
         env = self.env(special_orders_placed_since=since)
         env.ingest(items=base_items() + [
-            item("001-SO-OLD", status="-", ItemInventoryType="O", ItemDateEntered="2026-12-03T23:30:00"),
-            item("001-SO-NEW", status="-", ItemInventoryType="O", ItemDateEntered="2026-12-04T00:10:00")])
-        self.send(env, [tx("001-S9100", "Special Order Pickup", 1200, item="001-SO-OLD", date="2026-12-10T10:00:00"),
-                        tx("001-S9101", "Special Order Pickup", 800, item="001-SO-NEW", date="2026-12-10T11:00:00"),
-                        tx("001-S9102", "Special Order Pickup", 600, item="001-UNLINKED", date="2026-12-10T12:00:00"),
-                        tx("001-S9103", "Item Sold", 75, item="001-Z9", date="2026-12-10T13:00:00", desc="Fake Chain"),
-                        tx("001-S9103", "Special Order Pickup", 1200, item="001-SO-OLD", date="2026-12-10T13:00:00"),
-                        tx("001-S9104", "Voided: Special Order Pickup", 1200, item="001-SO-OLD",
-                           date="2026-12-10T14:00:00")])
+            # entered (arrived) after the cutoff, ordered before it: the order date decides
+            item("001-SO-OLD", status="-", ItemInventoryType="O", ItemDateEntered="2026-12-09T10:00:00",
+                 ItemSpecialOrderKey="001-00100-001"),
+            item("001-SO-NEW", status="-", ItemInventoryType="O", ItemDateEntered="2026-12-09T10:00:00")])
+        self.send(env, [
+            tx("001-00100", "Misc Charge: Unknown", 500, date="2026-12-03T23:30:00"),   # order taken Dec 3
+            tx("001-00200", "Misc Charge: Unknown", 300, date="2026-12-04T00:10:00"),   # order taken Dec 4
+            *self.neighbours((301, 302, 303), "2026-12-06T10:00:00"),                    # 304: no own sale on file,
+            *self.neighbours((305, 306, 307), "2026-12-07T10:00:00"),                    # numbered between Dec 6 and 7
+            *self.neighbours((401, 402, 403), "2026-11-20T10:00:00"),                    # 404: between Nov 20 and 21
+            *self.neighbours((405, 406, 407), "2026-11-21T10:00:00"),
+            *self.neighbours((501, 502, 503), "2026-12-03T10:00:00"),                    # 504: Dec 3 or 4, can't tell
+            *self.neighbours((505, 506, 507), "2026-12-04T10:00:00"),
+            tx("001-S9100", "Special Order Pickup", 1200, item="001-SO-OLD", date="2026-12-10T10:00:00"),
+            tx("001-S9101", "Special Order Pickup", 800, item="001-SO-NEW", date="2026-12-10T11:00:00",
+               ref="001-00200-001"),
+            tx("001-S9102", "Special Order Pickup", 600, item="001-UNLINKED", date="2026-12-10T12:00:00"),
+            tx("001-S9103", "Item Sold", 75, item="001-Z9", date="2026-12-10T13:00:00", desc="Fake Chain"),
+            tx("001-S9103", "Special Order Pickup", 1200, item="001-SO-OLD", date="2026-12-10T13:00:00"),
+            tx("001-S9104", "Voided: Special Order Pickup", 1200, item="001-SO-OLD", date="2026-12-10T14:00:00"),
+            tx("001-S9105", "Special Order Pickup", 700, item="001-U5", date="2026-12-10T15:00:00", ref="001-00304-001"),
+            tx("001-S9106", "Special Order Pickup", 700, item="001-U6", date="2026-12-10T16:00:00", ref="001-00404-001"),
+            tx("001-S9107", "Special Order Pickup", 700, item="001-U7", date="2026-12-10T17:00:00", ref="001-00504-001"),
+            # the order sale's number is someone else's sale: not this order's date
+            tx("001-S9108", "Special Order Pickup", 700, item="001-U8", date="2026-12-10T18:00:00",
+               ref="001-00200-002", cust="001-1001")])
         return env
 
     def test_special_orders_placed_before_the_cutoff_are_skipped(self):
         env = self.special_order_env("2026-12-04")
-        self.assertIsNone(self.sale(env, "001-S9100"))                # placed Dec 3, local time
+        self.assertIsNone(self.sale(env, "001-S9100"))                # ordered Dec 3, though the piece came Dec 9
         self.assertEqual(self.queued(env, "001-S9100"), [])
-        self.assertEqual(self.sale(env, "001-S9101")["total"], 800)   # placed Dec 4, local time
+        self.assertEqual(self.sale(env, "001-S9101")["total"], 800)   # ordered Dec 4, local time
         self.assertEqual(len(self.queued(env, "001-S9101")), 1)
-        self.assertIsNone(self.sale(env, "001-S9102"))                # no piece, no order date: skipped
+        self.assertIsNone(self.sale(env, "001-S9102"))                # no order number, no order date: skipped
         mixed = self.sale(env, "001-S9103")                           # the plain piece still goes out
         self.assertEqual((mixed["total"], [i["name"] for i in mixed["items"]]), (75, ["Fake Chain"]))
         self.assertEqual(self.queued(env, "001-S9104"), [])           # a void of a skipped order cancels nothing
+        self.assertEqual(self.sale(env, "001-S9105")["total"], 700)   # sale numbers: after Dec 6
+        self.assertIsNone(self.sale(env, "001-S9106"))                # sale numbers: Nov 20-21
+        self.assertIsNone(self.sale(env, "001-S9107"))                # sale numbers: Dec 3 or 4, undatable
+        self.assertIsNone(self.sale(env, "001-S9108"))                # other customer's sale, no neighbours
+
+    def test_special_order_dating_methods(self):
+        env = self.special_order_env("2026-12-04")
+        db = env.db()
+        try:
+            line = lambda key: db.execute("SELECT l.*, t.customer_key AS c FROM transaction_lines l JOIN transactions t "
+                                          "USING (sale_key) WHERE l.sale_key=? AND l.kind='special_order'",
+                                          (key,)).fetchone()
+            got = {k: eb.special_order_placed(db, line(k), line(k)["c"]) for k in
+                   ("001-S9100", "001-S9101", "001-S9102", "001-S9105", "001-S9106", "001-S9107", "001-S9108")}
+            verdicts = {k: eb.special_order_verdict(db, env.cfg, line(k), line(k)["c"]) for k in got}
+        finally:
+            db.close()
+        self.assertEqual(got["001-S9100"], (("2026-12-03", "2026-12-03"), "order sale"))  # through the piece's key
+        self.assertEqual(got["001-S9101"], (("2026-12-04", "2026-12-04"), "order sale"))
+        self.assertEqual(got["001-S9102"], (None, "no order number"))
+        self.assertEqual(got["001-S9105"], (("2026-12-06", "2026-12-07"), "sale numbers"))
+        self.assertEqual(got["001-S9106"], (("2026-11-20", "2026-11-21"), "sale numbers"))
+        self.assertEqual(got["001-S9108"], (None, "no order date"))
+        self.assertEqual(verdicts, {"001-S9100": "before", "001-S9101": "after", "001-S9102": "undatable",
+                                    "001-S9105": "after", "001-S9106": "before", "001-S9107": "undatable",
+                                    "001-S9108": "undatable"})
 
     def test_special_orders_all_sent_when_the_setting_is_empty(self):
         env = self.special_order_env("")
-        for key in ("001-S9100", "001-S9101", "001-S9102"):
+        for key in ("001-S9100", "001-S9101", "001-S9102", "001-S9106", "001-S9107"):
             self.assertEqual(len(self.queued(env, key)), 1, key)
         self.assertEqual(self.sale(env, "001-S9103")["total"], 1275)
 
@@ -2470,26 +2518,142 @@ class TestSalesFromTransactions(unittest.TestCase):
         day = lambda n: (date.today() - timedelta(days=n)).isoformat()
         env = self.env(on=False, sales_lookback_days=2)
         env.ingest(items=base_items() + [
-            item("001-SO-OLD", status="-", ItemInventoryType="O", ItemDateEntered=day(30) + "T10:00:00")])
+            item("001-SO-OLD", status="-", ItemInventoryType="O", ItemDateEntered=day(12) + "T10:00:00",
+                 ItemSpecialOrderKey="001-00100-001"),
+            # rung up a day before `since` (the item file's date), its transaction file after it
+            item("001-EARLY", "ItemVendStyleCode", "OM-100", status="S",
+                 sale={"key": "001-S9204", "date": day(16) + "T10:00:00", "price": 90, "tax": 11, "cust": "001-1004"})])
         self.send(env, [tx("001-S9200", "Item Sold", 75, item="001-Z1", date=day(20) + "T10:00:00"),   # before since
                         tx("001-S9201", "Item Sold", 80, item="001-Z2", date=day(10) + "T10:00:00"),   # missed
+                        tx("001-00100", "Misc Charge: Unknown", 200, date=day(30) + "T10:00:00"),     # the order
                         tx("001-S9202", "Special Order Pickup", 900, item="001-SO-OLD",
                            date=day(10) + "T11:00:00"),                                                # placed too early
-                        tx("001-S9203", "Shipping Charge", 25, date=day(10) + "T12:00:00")])           # not a sale
+                        tx("001-S9203", "Shipping Charge", 25, date=day(10) + "T12:00:00"),            # not a sale
+                        tx("001-S9204", "Item Sold", 90, item="001-EARLY", date=day(10) + "T13:00:00")])
         self.assertEqual(self.queued(env, "001-S9201"), [])          # stored while the setting was off
+        db = env.db()
+        db.execute("DELETE FROM sales WHERE sale_key='001-S9204'")   # never stored: only the lookback guards it
+        db.commit()
+        db.close()
         env.cfg.update(sales_from_transactions=True, special_orders_placed_since=day(15))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             eb.cmd_resend_sales(env.cfg, day(15))
-        self.assertIn("New 1, changed 0, cancelled 0, unchanged 0, left out 1.", out.getvalue())
+        self.assertIn("New 1, changed 0, cancelled 0, unchanged 0, kept as is 0, left out 1, dated before %s 1."
+                      % day(15), out.getvalue())
+        self.assertIn("Special order pickup lines since %s: sent 0, left out as placed before %s 1, left out "
+                      "with no order date 0." % (day(15), day(15)), out.getvalue())
         self.assertEqual(self.queued(env, "001-S9201"), [])          # counting changes nothing
         with contextlib.redirect_stdout(io.StringIO()):
             eb.cmd_resend_sales(env.cfg, day(15), apply=True)
             eb.cmd_resend_sales(env.cfg, day(15), apply=True)       # a second run sends nothing again
         self.assertEqual([p["total"] for p in self.queued(env, "001-S9201")], [80])  # older than lookback 2, still sent
-        for key in ("001-S9200", "001-S9202", "001-S9203"):
+        for key in ("001-S9200", "001-S9202", "001-S9203", "001-S9204"):  # S9204: a day before since, not reached
             self.assertEqual(self.queued(env, key), [], key)
         self.assertEqual(env.cfg["sales_lookback_days"], 2)          # the stretch is for that run only
+
+    # ---- a sale a destination already holds is never made worse ----
+
+    def degraded_env(self):
+        """001-S5000 went out from the item files with both pieces, SKUs and tax 195. Then the
+        item files stop holding one piece (as when Edge moves it), and Edge's transaction export
+        keys that line with a piece key the bridge does not know."""
+        env = self.env()
+        before = self.sale(env, "001-S5000")
+        self.assertEqual((before["tax"], sorted(i["sku"] for i in before["items"])), (195, ["OM-100", "OM-200"]))
+        db = env.db()
+        db.execute("UPDATE items SET sale_key=NULL, state='removed' WHERE item_key='001-I011'")
+        db.commit()
+        db.close()
+        return env, before
+
+    def test_an_unlinked_line_never_replaces_a_piece_already_sent(self):
+        env, before = self.degraded_env()
+        self.send(env, [tx("001-S5000", "Item Sold", 1000, item="001-T-0010"),
+                        tx("001-S5000", "Item Sold", 500, item="001-UNKNOWN-KEY")])
+        self.assertEqual(self.sale(env, "001-S5000"), before)        # kept as is
+        sent = self.queued(env, "001-S5000")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((sent[-1]["tax"], sorted(i["sku"] for i in sent[-1]["items"])), (195, ["OM-100", "OM-200"]))
+
+    def test_resend_counts_a_sale_that_would_lose_detail_as_kept(self):
+        env, before = self.degraded_env()
+        env.cfg["sales_from_transactions"] = False                   # stored, not acted on
+        self.send(env, [tx("001-S5000", "Item Sold", 1000, item="001-T-0010", date="2026-12-05T10:00:00"),
+                        tx("001-S5000", "Item Sold", 500, item="001-UNKNOWN-KEY", date="2026-12-05T10:00:00")])
+        env.cfg["sales_from_transactions"] = True
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            eb.cmd_resend_sales(env.cfg, "2026-11-01", apply=True)
+        self.assertIn("New 0, changed 0, cancelled 0, unchanged 0, kept as is 1,", out.getvalue())
+        self.assertIn("001-S5000 (kept as is): would lose sku; would lose tax", out.getvalue())
+        self.assertEqual(self.sale(env, "001-S5000"), before)
+        self.assertEqual(len(self.queued(env, "001-S5000")), 1)
+
+    def test_an_unlinked_line_takes_the_sales_own_free_piece(self):
+        env = self.env()
+        # three lines, two pieces in the item files: Edge's link rules leave two lines open
+        self.send(env, [tx("001-S5000", "Item Sold", 1000, item="001-T-0010"),
+                        tx("001-S5000", "Item Sold", 450, item="001-UNK-1"),
+                        tx("001-S5000", "Item Sold", 300, item="001-UNK-2", desc="Fake Ring")])
+        s = self.queued(env, "001-S5000")[-1]
+        by_key = {i["item_key"]: i for i in s["items"]}
+        self.assertEqual((by_key["001-I011"]["sku"], by_key["001-I011"]["price"], by_key["001-I011"]["tax"]),
+                         ("OM-200", 450, 65))                        # the sale's own piece, at the line's price
+        self.assertEqual(by_key["001-UNK-2"]["name"], "Fake Ring")
+        self.assertEqual((s["total"], s["tax"]), (1750, 195))
+
+    def test_a_layaway_pickup_does_not_turn_a_sent_sale_into_a_layaway(self):
+        env = self.env()
+        self.assertEqual(self.sale(env, "001-S5001")["type"], "sale")
+        self.send(env, [tx("001-S5001", "Layaway Pickup", 8000, item="001-I012", cust="001-1001")])
+        self.assertEqual(self.sale(env, "001-S5001")["type"], "sale")
+        self.assertEqual(len(self.queued(env, "001-S5001")), 1)      # nothing meaningful changed
+
+    def test_a_layaway_closed_in_the_item_files_becomes_a_sale(self):
+        env = self.env()
+        self.send(env, [tx("001-S5002", "Layaway Pickup", 300, item="001-I013", cust="001-1002")])
+        self.assertEqual(self.sale(env, "001-S5002")["type"], "layaway")
+        items = [i for i in base_items() if i["Key"] != "001-I013"] + [
+            item("001-I013", "ItemVendStyleCode", "MX-400", vendor="Marq", status="S",
+                 sale={"key": "001-S5002", "date": "2026-11-07T12:00:00", "cust": "001-1002", "price": 300, "tax": 39})]
+        env.ingest(items=items)
+        self.assertEqual(self.queued(env, "001-S5002")[-1]["type"], "sale")  # a real status change goes out
+
+    def test_the_store_number_keeps_the_form_already_sent(self):
+        env = self.env()
+        self.send(env, [tx("001-S9000", "Item Sold", 75, item="001-Z1", desc="Fake Chain")])
+        db = env.db()
+        p = json.loads(db.execute("SELECT payload FROM sales WHERE sale_key='001-S9000'").fetchone()[0])
+        p["store_id"] = "1"                                          # as an earlier version sent it
+        db.execute("UPDATE sales SET payload=?, digest='old' WHERE sale_key='001-S9000'", (json.dumps(p),))
+        db.commit()
+        db.close()
+        self.send(env, [tx("001-S9000", "Item Sold", 75, item="001-Z1", desc="Fake Chain"),
+                        tx("001-S9000", "Shipping Charge", 20)], name="3-Transaction.json")
+        db = env.db()
+        self.assertEqual(db.execute("SELECT digest FROM sales WHERE sale_key='001-S9000'").fetchone()[0], "old")
+        db.close()                                                   # not rebuilt, not sent again
+        self.assertEqual(self.sale(env, "001-S9000")["store_id"], "1")
+
+    def test_a_catch_up_never_changes_the_customer_on_a_sent_sale(self):
+        env = self.env()
+        env.cfg["sales_from_transactions"] = False
+        self.send(env, [tx("001-S5000", "Item Sold", 1000, item="001-T-0010", date="2026-12-05T10:00:00"),
+                        tx("001-S5000", "Item Sold", 500, item="001-I011", date="2026-12-05T10:00:00"),
+                        tx("001-S5000", "Item Sold", 250, item="001-MISSING", date="2026-12-05T10:00:00")])
+        db = env.db()
+        db.execute("UPDATE items SET data=json_set(data, '$.ItemSaleCustKey', '001-1001') WHERE sale_key='001-S5000'")
+        db.commit()
+        db.close()
+        env.cfg["sales_from_transactions"] = True
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            eb.cmd_resend_sales(env.cfg, "2026-11-01", apply=True)
+        self.assertIn("001-S5000 (changed): customer differs, kept for review", out.getvalue())
+        sent = self.queued(env, "001-S5000")
+        self.assertEqual(sent[-1]["total"], 1750)                    # the added piece goes out
+        self.assertEqual(sent[-1]["customer"]["key"], "001-1004")    # with the customer already sent
 
     def test_resend_sales_needs_the_setting_and_a_day(self):
         env = self.env(on=False)
@@ -2504,3 +2668,81 @@ class TestSalesFromTransactions(unittest.TestCase):
         self.send(env, [tx("001-S9010", "Layaway Pickup", 300, item="001-UNKNOWN", cust="001-1002")])
         self.assertIsNone(self.sale(env, "001-S9010"))
         self.assertEqual(self.queued(env, "001-S9010"), [])
+
+
+class TestMeaningfulChange(unittest.TestCase):
+    """review_resend: when a rebuilt sale may replace the one a destination already holds."""
+
+    def sale(self, **over):
+        s = {"sale_key": "001-S1", "status": "completed", "type": "sale", "date": "2026-12-05T10:00:00-05:00",
+             "total": 1500.0, "tax": 195.0, "currency": "CAD", "orig_sale_key": None, "store_id": 1,
+             "customer": {"key": "001-1004", "first_name": "PRIYA", "last_name": "X", "email": "p@example.com",
+                          "phone": "+14165550104"},
+             "items": [{"item_key": "001-I010", "sku": "OM-100", "name": "Fake Watch", "price": 1000.0, "tax": 130.0,
+                        "vendor": "Omega", "category": "Watches", "store_id": 1},
+                       {"item_key": "001-I011", "sku": "OM-200", "name": "Fake Watch 2", "price": 500.0, "tax": 65.0,
+                        "vendor": "Omega", "category": "Watches", "store_id": 1}]}
+        s.update(over)
+        return s
+
+    def items(self, *changes):
+        out = copy.deepcopy(self.sale()["items"])
+        for n, change in changes:
+            out[n].update(change)
+        return out
+
+    def verdict(self, new, voided=(), catch_up=False):
+        return eb.review_resend(self.sale(), new, voided, catch_up)
+
+    def test_not_meaningful(self):
+        for new in (self.sale(store_id="1"),                                        # how the store is written
+                    self.sale(items=self.items((0, {"vendor": "OMEGA", "category": "Watch", "store_id": "1"}))),
+                    self.sale(items=self.items()[::-1]),                            # piece order
+                    self.sale(total=1500.004)):                                     # under a cent
+            self.assertEqual(self.verdict(new)[0], "same", new)
+
+    def test_meaningful(self):
+        for new in (self.sale(total=1600.0, items=self.items((1, {"price": 600.0}))),
+                    self.sale(type="layaway"), self.sale(date="2026-12-06T10:00:00-05:00"),
+                    self.sale(tax=200.0, items=self.items((1, {"tax": 70.0}))),
+                    self.sale(items=self.items((1, {"sku": "OM-201"}))),
+                    self.sale(items=self.items((1, {"name": "Fake Watch Two"}))),
+                    self.sale(total=1750.0, items=self.items() + [{"item_key": "001-S1#2", "sku": None,
+                                                                    "name": "Fake Ring", "price": 250.0, "tax": 0.0}]),
+                    self.sale(customer=dict(self.sale()["customer"], key="001-1001"))):
+            verdict, sent, _ = self.verdict(new)
+            self.assertEqual(verdict, "send", new)
+            self.assertEqual(sent["store_id"], 1)
+
+    def test_a_sale_that_would_lose_detail_is_kept(self):
+        pseudo = {"item_key": "001-UNK", "sku": None, "name": "Fake line", "price": 500.0, "tax": 0.0}
+        cases = {
+            "sku": self.sale(tax=130.0, items=self.items()[:1] + [pseudo]),
+            "tax": self.sale(tax=130.0, items=self.items((1, {"tax": 0.0}))),
+            "line detail": self.sale(items=self.items((1, {"name": None}))),
+        }
+        for what, new in cases.items():
+            verdict, kept, notes = self.verdict(new)
+            self.assertEqual((verdict, kept), ("kept", self.sale()), what)
+            self.assertIn("would lose " + what, notes)
+        self.assertEqual(self.verdict(self.sale(items=self.items((1, {"sku": None}))))[0], "kept")
+
+    def test_a_voided_piece_may_go_with_its_tax(self):
+        new = self.sale(total=1000.0, tax=130.0, items=self.items()[:1])
+        self.assertEqual(self.verdict(new)[0], "kept")
+        self.assertEqual(self.verdict(new, voided=["001-I011"])[0], "send")
+
+    def test_a_better_line_replaces_a_bare_one(self):
+        bare = self.sale(tax=130.0, items=self.items()[:1] + [{"item_key": "001-UNK", "sku": None, "name": "Fake line",
+                                                               "price": 500.0, "tax": 0.0}])
+        verdict, sent, _ = eb.review_resend(bare, self.sale())
+        self.assertEqual((verdict, sent["tax"]), ("send", 195.0))
+
+    def test_a_catch_up_keeps_the_customer_sent(self):
+        other = dict(self.sale()["customer"], key="001-1001", first_name="JANE", email="jane@example.com")
+        verdict, sale, notes = self.verdict(self.sale(customer=other), catch_up=True)
+        self.assertEqual(verdict, "same")
+        self.assertEqual(notes, ["customer differs, kept for review"])
+        verdict, sale, notes = self.verdict(self.sale(customer=other, total=1600.0,
+                                                      items=self.items((1, {"price": 600.0}))), catch_up=True)
+        self.assertEqual((verdict, sale["customer"]["key"], sale["total"]), ("send", "001-1004", 1600.0))

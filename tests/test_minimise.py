@@ -427,6 +427,21 @@ class TestOneOffCommand(MinimiseCase):
         self.assertEqual(self.customer(env, "001-1001")["level"], 0)
 
 
+    def test_the_delivered_fill_finishes_after_a_stop_halfway(self):
+        env = self.env(enabled=False)
+        self.assertTrue(env.ingest())
+        db = env.db()
+        db.executescript("DROP INDEX customers_level; ALTER TABLE customers DROP COLUMN level; "
+                         "ALTER TABLE customers DROP COLUMN ids; ALTER TABLE customers DROP COLUMN sent_at;")
+        db.close()
+        with mock.patch.object(eb, "mark_sent", side_effect=RuntimeError("stopped")):
+            with self.assertRaises(RuntimeError):
+                eb.open_db(env.cfg)
+        self.assertIsNone(self.customer(env, "001-1001")["sent_at"])   # the columns are there, the fill is not
+        eb.open_db(env.cfg).close()                                     # the next start does it
+        self.assertIsNotNone(self.customer(env, "001-1001")["sent_at"])
+        self.assertIsNone(self.customer(env, "001-1005")["sent_at"])
+
 @unittest.skipUnless(_sqlcipher, "sqlcipher3 is not installed")
 class TestWithAnEncryptedDatabase(MinimiseCase):
     def test_minimising_works_the_same_and_encrypt_checks_every_table(self):

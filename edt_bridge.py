@@ -407,8 +407,14 @@ def upgrade_customers(db):
             db.execute(f"ALTER TABLE customers ADD COLUMN {col} {kind}")
     db.execute("CREATE INDEX IF NOT EXISTS customers_level ON customers(level, sent_at)")
     if "sent_at" not in have:
+        db.execute("DELETE FROM meta WHERE key='customers_sent_filled'")
+        db.commit()
+    # The fill and its marker are committed together: if the process stops halfway, nothing of
+    # it is kept and the next start does it again. mark_sent only fills what is empty.
+    if not db.execute("SELECT 1 FROM meta WHERE key='customers_sent_filled'").fetchone():
         for r in db.execute("SELECT event, key, payload, sent_at FROM outbox WHERE state='sent' ORDER BY id").fetchall():
             mark_sent(db, r, r["sent_at"])
+        db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('customers_sent_filled', ?)", (now_iso(),))
     db.commit()
 
 
@@ -952,28 +958,79 @@ def special_orders_cutoff(cfg):
     return day.replace(tzinfo=ZoneInfo(cfg["timezone"])) if ZoneInfo else day.replace(tzinfo=timezone.utc)
 
 
-def skipped_special_orders(db, cfg, lines):
-    """Line numbers of special order pickups placed before special_orders_placed_since.
-    Edge sends no line for the order itself, so the piece's ItemDateEntered is when it was
-    placed. A pickup the bridge cannot tie to a piece has no known order date and is
-    skipped too: it may have been booked elsewhere (Zoho) when it was ordered."""
+ORDER_NEIGHBOURS = 3   # sales on each side of an order number that must agree on its day
+ORDER_GAP = 50         # how far, in sale numbers, a neighbour may be
+
+
+def special_order_key(db, line):
+    """The sale number the special order was taken on, as (store part, number), or None.
+    Edge's pickup line carries it as ReferenceNo "003-38945-001" (order sale 003-38945, line
+    001); the piece carries the same value as ItemSpecialOrderKey."""
+    ref = line["reference_no"] if "reference_no" in line.keys() else ""
+    if not ref and line["piece_key"]:
+        row = db.execute("SELECT json_extract(data, '$.ItemSpecialOrderKey') FROM items WHERE item_key=?",
+                         (line["piece_key"],)).fetchone()
+        ref = row[0] if row and row[0] else ""
+    m = re.match(r"^(\d+)-(\d+)-\d+$", str(ref or "").strip())
+    return (m.group(1), m.group(2)) if m else None
+
+
+def special_order_placed(db, line, pickup_customer=""):
+    """(day, how) the special order behind a pickup line was placed, as far as Edge shows it.
+    day is a (first, last) pair of YYYY-MM-DD store days, or None when it cannot be told.
+    1. "order sale": the transaction with the order's own sale number, for the same customer.
+    2. "sale numbers": Edge numbers a store's sales in the order they are rung up, so an order
+       number lies between the days of the sales numbered just below and just above it. Used
+       only when ORDER_NEIGHBOURS each side, within ORDER_GAP numbers, run in date order."""
+    key = special_order_key(db, line)
+    if not key:
+        return None, "no order number"
+    store, number = key
+    own = db.execute("SELECT day, customer_key FROM transactions WHERE sale_key=? AND day<>''",
+                     (f"{store}-{number}",)).fetchone()
+    if own and (not pickup_customer or not own["customer_key"] or own["customer_key"] == pickup_customer):
+        return (own["day"], own["day"]), "order sale"
+    shape = f"{store}-" + "[0-9]" * len(number)  # same width, so text order is number order
+    near = lambda op, order: [r for r in db.execute(
+        f"SELECT sale_key, day FROM transactions WHERE sale_key GLOB ? AND sale_key {op} ? AND day<>'' "
+        f"ORDER BY sale_key {order} LIMIT ?", (shape, f"{store}-{number}", ORDER_NEIGHBOURS)).fetchall()
+        if abs(int(r["sale_key"].split("-")[1]) - int(number)) <= ORDER_GAP]
+    lower, upper = near("<", "DESC")[::-1], near(">", "ASC")
+    days = [r["day"] for r in lower + upper]
+    if len(lower) < ORDER_NEIGHBOURS or len(upper) < ORDER_NEIGHBOURS or days != sorted(days):
+        return None, "no order date"
+    return (lower[-1]["day"], upper[0]["day"]), "sale numbers"
+
+
+def special_order_verdict(db, cfg, line, pickup_customer=""):
+    """"after", "before" or "undatable" for a special order pickup line against
+    special_orders_placed_since. From sale numbers, "after" needs the sale numbered just below
+    the order to be a full day past the cutoff: in Edge's history (2,041 orders whose own sale
+    is on file) the neighbours put the order a day off in about one in a hundred."""
     cutoff = special_orders_cutoff(cfg)
     if not cutoff:
+        return "after"
+    first = cutoff.strftime("%Y-%m-%d")
+    margin = (cutoff + timedelta(days=1)).strftime("%Y-%m-%d")
+    placed, how = special_order_placed(db, line, pickup_customer)
+    if not placed:
+        return "undatable"
+    low, high = placed
+    if how == "order sale":
+        return "after" if low >= first else "before"
+    if low >= margin:
+        return "after"
+    return "before" if high < first else "undatable"
+
+
+def skipped_special_orders(db, cfg, lines, pickup_customer=""):
+    """Line numbers of special order pickups not shown to be placed on or after
+    special_orders_placed_since: placed before it, or with no order date Edge can show. Either
+    may have been booked elsewhere (Zoho) when it was ordered, so it is left out."""
+    if not special_orders_cutoff(cfg):
         return set()
-    skip = set()
-    for l in lines:
-        if l["kind"] != "special_order":
-            continue
-        row = db.execute("SELECT data FROM items WHERE item_key=?", (l["piece_key"],)).fetchone() \
-            if l["piece_key"] else None
-        placed = edge_date(json.loads(row["data"]).get("ItemDateEntered"), cfg["timezone"]) if row else None
-        try:
-            if placed and datetime.fromisoformat(placed) >= cutoff:
-                continue
-        except (ValueError, TypeError):
-            pass
-        skip.add(l["line_no"])
-    return skip
+    return {l["line_no"] for l in lines if l["kind"] == "special_order"
+            and special_order_verdict(db, cfg, l, pickup_customer) != "after"}
 
 
 def build_sale_from_transactions(db, cfg, sale_key):
@@ -983,10 +1040,10 @@ def build_sale_from_transactions(db, cfg, sale_key):
     so a sale already sent keeps its date."""
     head = db.execute("SELECT sale_date, store_id, customer_key FROM transactions WHERE sale_key=?",
                       (sale_key,)).fetchone()
-    all_lines = db.execute(f"SELECT line_no, kind, voided, item_key, piece_key, amount, description "
+    all_lines = db.execute(f"SELECT line_no, kind, voided, item_key, piece_key, amount, description, reference_no "
                            f"FROM transaction_lines WHERE sale_key=? AND kind IN {SQL_PIECE} ORDER BY line_no",
                            (sale_key,)).fetchall()
-    skip = skipped_special_orders(db, cfg, all_lines)
+    skip = skipped_special_orders(db, cfg, all_lines, head["customer_key"] if head else "")
     if skip:
         all_lines = [l for l in all_lines if l["line_no"] not in skip]
         if not all_lines:
@@ -1003,17 +1060,34 @@ def build_sale_from_transactions(db, cfg, sale_key):
     in_sale = sorted((r for r in known.values() if r["state"] in ("sold", "layaway") and r["sale_key"] == sale_key),
                      key=lambda r: r["item_key"])
     first = json.loads(in_sale[0]["data"]) if in_sale else {}
+    prev = db.execute("SELECT payload FROM sales WHERE sale_key=?", (sale_key,)).fetchone()
+    prev = json.loads(prev[0]) if prev and prev[0] else None
     # A layaway is sent when it starts, from the item files. A pickup the bridge cannot tie to
     # a piece of this sale may be the end of a layaway sent under another number: leave it out.
-    if not db.execute("SELECT 1 FROM sales WHERE sale_key=?", (sale_key,)).fetchone():
+    if prev is None:
         ours = {r["item_key"] for r in in_sale}
         lines = [l for l in lines if l["kind"] != "layaway" or l["piece_key"] in ours]
         if not lines:
             return None
+    # A line Edge's export could not tie to a piece is still one of this sale's own pieces when
+    # the item files hold one the other lines did not take: the nearest in price.
+    taken = {l["piece_key"] for l in lines if l["piece_key"] in known}
+    free = [r for r in in_sale if r["item_key"] not in taken]
+    piece_of = {}
+    for l in lines:
+        if l["piece_key"] in known or not free:
+            continue
+        price = l["amount"] or 0.0
+        r = min(free, key=lambda r: abs(sale_amount(json.loads(r["data"]).get("ItemSalePrice")) - price))
+        piece_of[l["line_no"]] = r
+        free.remove(r)
+    store = head["store_id"]
+    store = int(store) if str(store).isdigit() else store  # as the item files give it: a number
     items, total, tax = [], 0.0, 0.0
     for l in lines:
         price = l["amount"] or 0.0
         r = known.get(l["piece_key"]) if l["piece_key"] else None
+        r = r or piece_of.get(l["line_no"])
         if r:
             line = sale_item(r["item_key"], r["sku"], json.loads(r["data"]))
             line["price"] = price
@@ -1021,11 +1095,18 @@ def build_sale_from_transactions(db, cfg, sale_key):
         else:
             line = {"item_key": l["item_key"] or f"{sale_key}#{l['line_no']}", "sku": None,
                     "name": l["description"] or None, "price": price, "tax": 0.0,
-                    "store_id": head["store_id"]}
+                    "store_id": store}
         total += price
         tax += line.get("tax") or 0.0
         items.append(line)
-    layaway = any(l["kind"] == "layaway" for l in lines) or any(r["state"] == "layaway" for r in in_sale)
+    if prev is None:
+        layaway = any(l["kind"] == "layaway" for l in lines) or any(r["state"] == "layaway" for r in in_sale)
+    elif in_sale:
+        # A sale already sent changes type only when the item files say the layaway is open or
+        # closed. A "Layaway Pickup" line is the layaway being collected, not a sale becoming one.
+        layaway = any(r["state"] == "layaway" for r in in_sale)
+    else:
+        layaway = prev.get("type") == "layaway"  # nothing in Edge says the type changed
     return {
         "sale_key": sale_key,
         "status": "completed",
@@ -1034,7 +1115,7 @@ def build_sale_from_transactions(db, cfg, sale_key):
         "total": round(total, 2),  # before tax
         "tax": round(tax, 2),
         "currency": cfg["currency"],
-        "store_id": first.get("ItemStoreId") or head["store_id"],
+        "store_id": first.get("ItemStoreId") or store,
         "orig_sale_key": first.get("ItemOrigSaleKey") or None,
         "customer": sale_customer(db, first.get("ItemSaleCustKey") or head["customer_key"]),
         "items": items,
@@ -1090,29 +1171,121 @@ def too_old(sale, cfg):
         return False
 
 
-def emit_sale(db, cfg, sale_key):
+def _money(value):
+    try:
+        return round(float(value or 0), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def sale_essence(sale):
+    """The fields of a sale a destination acts on. Two sales with the same essence are the same
+    sale: a resend that changes only other things (how the store number is written, a vendor or
+    category spelling, the customer's details when minimising) is not a change. Meaningful:
+    status, type, date, total, tax, currency, layaway link, store, which customer, and for each
+    piece its key, SKU, name, price and tax."""
+    c = sale.get("customer") if isinstance(sale.get("customer"), dict) else {}
+    store = sale.get("store_id")
+    return {
+        "status": sale.get("status"), "type": sale.get("type"), "date": sale.get("date"),
+        "total": _money(sale.get("total")), "tax": _money(sale.get("tax")), "currency": sale.get("currency"),
+        "orig_sale_key": sale.get("orig_sale_key") or None,
+        "store_id": None if store is None else str(store),
+        "customer": {k: c.get(k) for k in ("key", "first_name", "last_name", "last_initial", "email",
+                                           "phone", "minimal")} if c else None,
+        "items": sorted([str(i.get("item_key")), i.get("sku"), i.get("name"), _money(i.get("price")),
+                         _money(i.get("tax"))] for i in sale.get("items") or []),
+    }
+
+
+def sale_losses(prev, new, voided=()):
+    """What a destination holding `prev` would lose if `new` replaced it: a piece with its SKU,
+    a SKU, product detail, or tax. A piece Edge voided on the sale may go, with its tax."""
+    lost = []
+    gone_ok = {str(k) for k in voided}
+    old = {str(i.get("item_key")): i for i in prev.get("items") or []}
+    now = {str(i.get("item_key")): i for i in new.get("items") or []}
+    for key, i in old.items():
+        if key in gone_ok:
+            continue
+        n = now.get(key)
+        if i.get("sku") and (not n or not n.get("sku")):
+            lost.append("sku")
+        elif n is not None and i.get("name") and not n.get("name"):
+            lost.append("line detail")
+    named = lambda items: sum(1 for k, i in items.items() if i.get("name") and k not in gone_ok)
+    if named(now) < named(old):
+        lost.append("line detail")
+    kept_tax = _money(prev.get("tax")) - sum(_money(i.get("tax")) for k, i in old.items() if k in gone_ok)
+    if _money(prev.get("tax")) > 0 and _money(new.get("tax")) < kept_tax - 0.01:
+        lost.append("tax")
+    return sorted(set(lost))
+
+
+def review_resend(prev, new, voided=(), catch_up=False):
+    """Whether a rebuilt sale may replace the one a destination already holds.
+    Returns (verdict, sale, notes): "send" with the sale to send, "same" when nothing meaningful
+    differs (see sale_essence), or "kept" when the new one would lose SKU, product detail or tax
+    (see sale_losses), in which case the destination keeps what it has.
+    The store number keeps the form the destination already has. In a catch-up the customer on
+    a sale already sent never changes: the one sent stays, and the sale is noted for review."""
+    new, notes = dict(new), []
+    if prev.get("store_id") is not None and str(prev.get("store_id")) == str(new.get("store_id")):
+        new["store_id"] = prev["store_id"]
+    if catch_up:
+        if sale_essence(prev)["customer"] != sale_essence(new)["customer"]:
+            notes.append("customer differs, kept for review")
+        new["customer"] = prev.get("customer")
+    lost = sale_losses(prev, new, voided)
+    if lost:
+        return "kept", prev, notes + ["would lose " + x for x in lost]
+    if sale_essence(prev) == sale_essence(new):
+        return "same", prev, notes
+    return "send", new, notes
+
+
+def plan_sale(db, cfg, sale_key, catch_up=False):
+    """What sending this sale now would do: (verdict, sale, notes). Verdicts: "new", "changed",
+    "same", "kept" (would lose detail; the stored one stays), "cancel" (sale is the cancellation
+    to send) and "none" (nothing to send)."""
     sale = build_sale(db, cfg, sale_key)
     prev = db.execute("SELECT digest, payload FROM sales WHERE sale_key=?", (sale_key,)).fetchone()
+    held = json.loads(prev["payload"]) if prev and prev["payload"] else None
     if sale is None:
         # Every item left the sale. If we had sent it, send a cancellation.
-        if prev and prev["payload"]:
-            cancelled = json.loads(prev["payload"])
-            if cancelled.get("status") != "cancelled":
-                cancelled["status"] = "cancelled"
-                enqueue(db, cfg, "sale", sale_key, cancelled)
-                db.execute("UPDATE sales SET digest=?, payload=?, updated_at=? WHERE sale_key=?",
-                           (digest_of(cancelled), json.dumps(cancelled), now_iso(), sale_key))
-        return
-    d = digest_of(sale)
-    if prev and prev["digest"] == d:
-        return
-    if prev and prev["payload"] and minimise_cfg(cfg)["enabled"] \
-            and sale_core(json.loads(prev["payload"])) == sale_core(sale):
-        return  # only how much of the customer is stored differs
-    db.execute("INSERT OR REPLACE INTO sales (sale_key, digest, payload, updated_at) VALUES (?,?,?,?)",
-               (sale_key, d, json.dumps(sale), now_iso()))
-    if not too_old(sale, cfg):
+        if held and held.get("status") != "cancelled":
+            return "cancel", dict(held, status="cancelled"), []
+        return "none", None, []
+    if prev and prev["digest"] == digest_of(sale):
+        return "same", sale, []
+    if held is None:
+        return "new", sale, []
+    if minimise_cfg(cfg)["enabled"] and sale_core(held) == sale_core(sale):
+        return "same", held, []  # only how much of the customer is stored differs
+    if cfg.get("sales_from_transactions") and held.get("status") != "cancelled":
+        voided = [r[0] for r in db.execute(
+            f"SELECT piece_key FROM transaction_lines WHERE sale_key=? AND voided=1 AND piece_key IS NOT NULL "
+            f"AND kind IN {SQL_PIECE}", (sale_key,))] if has_transactions(db) else []
+        verdict, sale, notes = review_resend(held, sale, voided, catch_up)
+        return ("changed" if verdict == "send" else verdict), sale, notes
+    return "changed", sale, []
+
+
+def emit_sale(db, cfg, sale_key, catch_up=False):
+    verdict, sale, notes = plan_sale(db, cfg, sale_key, catch_up)
+    if verdict == "cancel":
         enqueue(db, cfg, "sale", sale_key, sale)
+        db.execute("UPDATE sales SET digest=?, payload=?, updated_at=? WHERE sale_key=?",
+                   (digest_of(sale), json.dumps(sale), now_iso(), sale_key))
+    elif verdict in ("new", "changed"):
+        db.execute("INSERT OR REPLACE INTO sales (sale_key, digest, payload, updated_at) VALUES (?,?,?,?)",
+                   (sale_key, digest_of(sale), json.dumps(sale), now_iso()))
+        if not too_old(sale, cfg):
+            enqueue(db, cfg, "sale", sale_key, sale)
+    if notes:
+        log.warning("sale %s: %s%s", sale_key, "; ".join(notes),
+                    " (left as the destination has it)" if verdict == "kept" else "")
+    return verdict, sale, notes
 
 
 def emit_stock(db, cfg, sku):
@@ -4501,38 +4674,52 @@ def cmd_resend_sales(cfg, since, apply=False):
     """Once, after switching sales_from_transactions on: build every sale whose transaction
     lines start on or after `since` (YYYY-MM-DD) and queue the ones that are new or changed.
     New transaction files do this by themselves; this catches up the ones already stored.
-    sales_lookback_days is stretched back to `since` for this run only. Without --yes it
-    only counts. special_orders_placed_since still applies."""
+    sales_lookback_days reaches back to the start of `since` (store time) for this run only,
+    never further. Without --yes it only counts. special_orders_placed_since still applies.
+    A sale a destination already holds is never sent so that it loses SKU, product detail or
+    tax ("kept as is"), and its customer never changes ("for review")."""
     if not cfg.get("sales_from_transactions"):
         sys.exit('Set "sales_from_transactions": true in the config first. Nothing was changed.')
     try:
         start = datetime.strptime(str(since or ""), "%Y-%m-%d")
     except ValueError:
         sys.exit("resend-sales needs --since YYYY-MM-DD. Nothing was changed.")
-    run_cfg = dict(cfg, sales_lookback_days=(datetime.now() - start).days + 2)
+    zone = ZoneInfo(cfg["timezone"]) if ZoneInfo else timezone.utc
+    reach = datetime.now(timezone.utc) - start.replace(tzinfo=zone)
+    run_cfg = dict(cfg, sales_lookback_days=max(reach.total_seconds(), 0) / 86400)
     lock = single_instance(cfg) if apply else None  # the watcher must not be writing meanwhile
     db = open_db(cfg)
+    day = start.strftime("%Y-%m-%d")
     keys = [r[0] for r in db.execute(
         f"SELECT DISTINCT t.sale_key FROM transactions t JOIN transaction_lines l ON l.sale_key = t.sale_key "
-        f"WHERE t.day >= ? AND l.kind IN {SQL_PIECE} ORDER BY t.sale_key", (start.strftime("%Y-%m-%d"),))]
-    counts = {"new": 0, "changed": 0, "cancelled": 0, "same": 0, "not sent": 0}
+        f"WHERE t.day >= ? AND l.kind IN {SQL_PIECE} ORDER BY t.sale_key", (day,))]
+    counts = dict.fromkeys(("new", "changed", "cancel", "same", "kept", "none", "early"), 0)
+    review = []
     for key in keys:
-        prev = db.execute("SELECT digest, payload FROM sales WHERE sale_key=?", (key,)).fetchone()
-        sale = build_sale(db, run_cfg, key)
-        if sale is None:
-            sent = prev and prev["payload"] and json.loads(prev["payload"]).get("status") != "cancelled"
-            counts["cancelled" if sent else "not sent"] += 1
-        elif prev and prev["digest"] == digest_of(sale):
-            counts["same"] += 1
-        else:
-            counts["changed" if prev else "new"] += 1
-        if apply:
-            emit_sale(db, run_cfg, key)
+        verdict, sale, notes = (emit_sale if apply else plan_sale)(db, run_cfg, key, catch_up=True)
+        if verdict in ("new", "changed") and too_old(sale, run_cfg):
+            verdict = "early"
+        counts[verdict] += 1
+        if notes:
+            review.append((key, verdict, notes))
+    so = {"after": 0, "before": 0, "undatable": 0}
+    if special_orders_cutoff(cfg):
+        for l in db.execute("SELECT l.*, t.customer_key AS pickup_customer FROM transaction_lines l JOIN transactions t "
+                            "ON t.sale_key = l.sale_key WHERE t.day >= ? AND l.kind='special_order' AND l.voided=0",
+                            (day,)).fetchall():
+            so[special_order_verdict(db, cfg, l, l["pickup_customer"])] += 1
     if apply:
         db.commit()
     print("Sales with transaction lines since %s: %d. New %d, changed %d, cancelled %d, unchanged %d, "
-          "left out %d." % (start.strftime("%Y-%m-%d"), len(keys), counts["new"], counts["changed"],
-                            counts["cancelled"], counts["same"], counts["not sent"]))
+          "kept as is %d, left out %d, dated before %s %d." % (
+              day, len(keys), counts["new"], counts["changed"], counts["cancel"], counts["same"],
+              counts["kept"], counts["none"], day, counts["early"]))
+    if special_orders_cutoff(cfg):
+        print("Special order pickup lines since %s: sent %d, left out as placed before %s %d, left out with "
+              "no order date %d." % (day, so["after"], cfg["special_orders_placed_since"], so["before"],
+                                     so["undatable"]))
+    for key, verdict, notes in review:
+        print("  %s (%s): %s" % (key, "kept as is" if verdict == "kept" else verdict, "; ".join(notes)))
     print("Queued for the destinations." if apply else "Nothing was changed. Run again with --yes to queue them.")
     db.close()
     del lock
