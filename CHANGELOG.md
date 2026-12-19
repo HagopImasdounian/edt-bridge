@@ -6,6 +6,11 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Added
 
+- Keeping less customer data. New `minimise` setting, off by default. When on, a customer is stored without street, city, dates or notes, Edge's customer files are deleted as soon as they are read, and once a destination has acknowledged a customer the email, phone and last name are kept only as SHA-256 hashes next to the first name, last initial, province or state, country and postal code. A later sale for that customer goes out with the customer key and the hashes, marked `minimal`. `edt_bridge.py minimise` applies the setting once to customers already stored; without `--yes` it only counts. See [configuration](docs/configuration.md#keeping-less-customer-data).
+- The bridge records when a destination first acknowledged a customer's details (`customers.sent_at`). This happens with `minimise` off too, and changes nothing else.
+- `encrypt` now checks every table in the encrypted copy against the original, including transactions.
+- CI runs the tests a second time with the optional encryption package installed.
+
 - Transactions. The bridge now reads the `*Transaction.json` files Edge Data Transfer sends when Upload Transactions is on, full and incremental: every line of every sale, including returns, voids, layaway and special order pickups, repairs, gift certificates, trade-ins, shipping and other charges, with the staff member who rang it up. A sale's lines in a new file replace the stored ones. Transactions are stored only: they send nothing to destinations, which still hear about sales from the item files.
 - Each transaction line is matched to the piece the bridge holds, so reports can show its brand and category.
 - Web interface: a Reports page with net sales, number of sales, average sale, pieces sold and returns for any date range and store, compared with the year before; a chart of net sales by day or month; and tables by store, staff, brand and category, top sellers, and services. The Sales page lists every transaction with its lines. Customer and piece pages show their transactions, and customer totals come from them.

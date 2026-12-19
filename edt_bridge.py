@@ -36,6 +36,7 @@ Setup
   python3 edt_bridge.py serve                # the web interface: inventory, sales, customers
   python3 edt_bridge.py api                  # the data API, for other systems to read from
   python3 edt_bridge.py apikey create --name website --scopes inventory,sales
+  python3 edt_bridge.py minimise             # count what trimming stored customers would change
 
 Web interface: `serve` opens on http://127.0.0.1:8787 and only this machine can
 reach it; it will not listen on any other address. To open it to others, point
@@ -126,6 +127,12 @@ Privacy: these files hold customer names, emails and phone numbers. Processed
 files are kept for `retention_days` and then deleted. Set it to 0 to delete
 them as soon as they are processed.
 
+Keeping less (optional): "minimise": {"enabled": true} stores a customer without the
+street, city, dates and notes, and deletes Edge's customer files as soon as they are
+read. Once a destination has acknowledged a customer, the email, phone and last name are
+kept only as SHA-256 hashes, next to the first name, last initial, province or state,
+country and postal code. See docs/configuration.md, "Keeping less customer data".
+
 Encrypting the database (optional): set "db_key_env": "EDT_DB_KEY" in the config and
 put 64 hex characters in that environment variable. The whole database file is then
 AES-256 encrypted with SQLCipher, which is the one optional package
@@ -182,6 +189,7 @@ EXAMPLE_CONFIG = {
     "sku_fields": ["ItemMetaBaseSKU", "ItemVendStyleCode", "ItemStyle"],
     "heartbeat_url": "",
     "db_key_env": "",
+    "minimise": {"enabled": False, "raw_days": 7, "idle_days": 0, "last_name": "until_sent"},
     "phone_country_code": "1",
     "gold_rules": [],
     "ui": {"host": "127.0.0.1", "port": 8787, "password_env": "EDT_UI_PASSWORD",
@@ -244,7 +252,8 @@ CREATE TABLE IF NOT EXISTS items (
 CREATE INDEX IF NOT EXISTS items_sale ON items(sale_key);
 CREATE INDEX IF NOT EXISTS items_sku ON items(sku, state);
 CREATE TABLE IF NOT EXISTS customers (
-    customer_key TEXT PRIMARY KEY, digest TEXT, data TEXT, updated_at TEXT);
+    customer_key TEXT PRIMARY KEY, digest TEXT, data TEXT, updated_at TEXT,
+    level INTEGER DEFAULT 0, ids TEXT, sent_at TEXT);
 CREATE TABLE IF NOT EXISTS sales (
     sale_key TEXT PRIMARY KEY, digest TEXT, payload TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS outbox (
@@ -377,8 +386,24 @@ def connect_db(cfg, path=None, readonly=False, timeout=5.0):
             raise DbKeyError(f"{path} could not be opened with the key. Either the key is wrong, or "
                              "the database was made before encryption was turned on (run: "
                              "edt_bridge.py encrypt).")
+    if not readonly and minimise_cfg(cfg)["enabled"]:
+        db.execute("PRAGMA secure_delete = ON")  # what is trimmed is overwritten, not left in free pages
     db.row_factory = mod.Row
     return db
+
+
+def upgrade_customers(db):
+    """Databases made before minimising: add the three columns, and note which customers a
+    destination already holds, from the deliveries still on record."""
+    have = {r[1] for r in db.execute("PRAGMA table_info(customers)")}
+    for col, kind in (("level", "INTEGER DEFAULT 0"), ("ids", "TEXT"), ("sent_at", "TEXT")):
+        if col not in have:
+            db.execute(f"ALTER TABLE customers ADD COLUMN {col} {kind}")
+    db.execute("CREATE INDEX IF NOT EXISTS customers_level ON customers(level, sent_at)")
+    if "sent_at" not in have:
+        for r in db.execute("SELECT event, key, payload, sent_at FROM outbox WHERE state='sent' ORDER BY id").fetchall():
+            mark_sent(db, r, r["sent_at"])
+    db.commit()
 
 
 def open_db(cfg, dry_run=False):
@@ -412,6 +437,7 @@ def open_db(cfg, dry_run=False):
             except OSError:
                 pass
     db.executescript(SCHEMA)
+    upgrade_customers(db)
     if db.execute("PRAGMA user_version").fetchone()[0] != VIEWS_VERSION:
         for name in ("customer_list", "sale_lines", "unreferenced", "skus", "pieces"):
             db.execute(f"DROP VIEW IF EXISTS {name}")
@@ -546,7 +572,7 @@ def customer_event(key, data):
             "state": a.get("AddressState"), "zip": a.get("AddressZip"),
             "country": a.get("AddressCountry"),
         })
-    return {
+    out = {
         "customer_key": key,
         "first_name": data.get("CustomerFirstName"),
         "last_name": data.get("CustomerLastName"),
@@ -558,6 +584,232 @@ def customer_event(key, data):
         "store_id": data.get("CustomerStoreId"),
         "date_entered": data.get("CustomerDateEntered"),
     }
+    edt = data.get("_edt")
+    if isinstance(edt, dict):  # only when minimising: how much of the record is kept
+        out["stored"] = "minimal" if edt.get("level") == 2 else "trimmed"
+        if edt.get("last_name") == "initial":
+            out["last_name_is_initial"] = True
+    return out
+
+
+# --------------------------------------------------------------------------
+# Minimising: keep only what a customer record is needed for
+# --------------------------------------------------------------------------
+#
+# Off by default ("minimise": {"enabled": false}). When on, a customer record is kept at
+# one of two levels (0 is the full record, as before):
+#
+#   1 trimmed   first name, last name, company, email, phone, province or state, country,
+#               postal code, consent flags. No street, no city, no dates, no notes.
+#   2 minimal   first name, last initial, province or state, country, postal code, consent
+#               flags. Email, phone, last name and city are kept only as SHA-256 hashes.
+#
+# A record arrives at level 1 and drops to level 2 once a destination has acknowledged it
+# (a sale or customer event that carried the email, phone or name) and raw_days have
+# passed. From then on a sale for that customer goes out with the customer key and the
+# hashes, and the destination fills in the rest from what it already holds. A customer no
+# destination has received stays at level 1, because Edge sends a customer again only when
+# the record changes, not with every sale. idle_days (0 = never) drops such a record to
+# level 2 anyway once Edge has not sent it for that long; a later sale then reaches the
+# destination without the email or phone unless Edge sends the record again first.
+#
+# The hashes are the ones Meta and Google take for customer matching: SHA-256 of the
+# normalised value, hex. They cannot be turned back, but a phone number has few enough
+# possible values that a hash can be found by trying them all, so the hashes are still
+# personal data: encrypt the database too (db_key_env).
+
+def minimise_cfg(cfg):
+    m = cfg.get("minimise") if isinstance(cfg.get("minimise"), dict) else {}
+
+    def days(name, default):
+        v = m.get(name, default)
+        return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else default
+    return {"enabled": m.get("enabled") is True, "raw_days": days("raw_days", 7),
+            "idle_days": days("idle_days", 0),
+            "last_name": "initial" if m.get("last_name") == "initial" else "until_sent"}
+
+
+def sha256_hex(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest() if text else None
+
+
+def canonical_email(email):
+    """A cleaned email in its one true form: Gmail ignores dots and anything after a plus."""
+    local, _, domain = email.partition("@")
+    if domain in ("gmail.com", "googlemail.com"):
+        return local.replace(".", "").split("+")[0] + "@gmail.com"
+    return email
+
+
+def name_key(value):
+    return (clean_text(value) or "").lower()
+
+
+def customer_ids(data, cfg):
+    """The hashes the ad platforms match on, from a full Edge customer record.
+      em        email, trimmed and lower-cased (Meta; Google for every address but Gmail)
+      em_canon  the same, with Gmail dots and +tags removed (Google's rule for Gmail)
+      ph        phone as digits with the country code, no plus (Meta)
+      ph_e164   phone as +14165550100 (Google)
+      fn, ln    first and last name, trimmed and lower-cased
+      ct        city, lower-cased, letters only (Meta)
+    Province or state, country and postal code stay readable, so they are hashed when sent."""
+    cc = str(cfg.get("phone_country_code") or "1")
+    ids = {"em": [], "em_canon": [], "ph": [], "ph_e164": [], "ct": []}
+
+    def add(name, value):
+        h = sha256_hex(value)
+        if h and h not in ids[name]:
+            ids[name].append(h)
+    for e in data.get("Emails") or []:
+        good = clean_email(unwrap(e).get("EmailEmail"))
+        if good:
+            add("em", good)
+            add("em_canon", canonical_email(good))
+    for p in data.get("Phones") or []:
+        good = clean_phone(unwrap(p).get("PhonePhone"), cc)
+        if good:
+            add("ph", good[1:])
+            add("ph_e164", good)
+    for a in data.get("Addresses") or []:
+        add("ct", re.sub(r"[\W\d_]+", "", name_key(unwrap(a).get("AddressCity"))))
+    ids["fn"] = sha256_hex(name_key(data.get("CustomerFirstName")))
+    ids["ln"] = sha256_hex(name_key(data.get("CustomerLastName")))
+    return ids
+
+
+def last_initial(name):
+    text = clean_text(name) or ""
+    return text[0].upper() + "." if text else None
+
+
+CUSTOMER_KEPT = ("CustomerKey", "CustomerFirstName", "CustomerStoreId", "CustomerDateEntered",
+                 "CustomerInactive", "CustomerIsCompany")
+ADDRESS_KEPT = ("AddressType", "AddressState", "AddressZip", "AddressCountry")
+
+
+def trim_customer(data, cfg, level):
+    """A customer record cut down to level 1 or 2 (see above). Works on a full record or on
+    one already trimmed, and never adds anything back."""
+    was = data.get("_edt") if isinstance(data.get("_edt"), dict) else {}
+    initial = level == 2 or was.get("last_name") == "initial" or minimise_cfg(cfg)["last_name"] == "initial"
+    out = {k: data[k] for k in CUSTOMER_KEPT if k in data}
+    out["CustomerLastName"] = last_initial(data.get("CustomerLastName")) if initial else data.get("CustomerLastName")
+    if level == 1:
+        out["CustomerCompany"] = data.get("CustomerCompany")
+
+    def part(rec, fields):
+        inner = unwrap(rec)
+        return {"Key": rec.get("Key") if isinstance(rec, dict) else None,
+                "PairValue": {f: inner[f] for f in fields if f in inner}}
+    out["Addresses"] = [part(a, ADDRESS_KEPT) for a in data.get("Addresses") or []]
+    out["Emails"] = [part(e, ("EmailType", "EmailSendPromo") + (("EmailEmail",) if level == 1 else ()))
+                     for e in data.get("Emails") or []]
+    out["Phones"] = [part(x, ("PhoneType", "PhoneDoNotContact") + (("PhonePhone", "PhonePhoneExt") if level == 1 else ()))
+                     for x in data.get("Phones") or []]
+    out["_edt"] = {"level": level, "last_name": "initial" if initial else "full"}
+    return out
+
+
+def carries_contact(customer):
+    """True when a sale's customer block holds something a destination can know them by."""
+    c = customer if isinstance(customer, dict) else {}
+    return bool(not c.get("minimal") and (c.get("email") or c.get("phone") or
+                                          (c.get("first_name") and c.get("last_name"))))
+
+
+def mark_sent(db, row, when=None):
+    """A destination took this event: note that it now holds the customer's details."""
+    try:
+        body = json.loads(row["payload"])
+    except (TypeError, ValueError):
+        return
+    if row["event"] == "sale":
+        c = body.get("customer") if isinstance(body, dict) else None
+        key = c.get("key") if carries_contact(c) else None
+    elif row["event"] == "customer":
+        key = row["key"] if isinstance(body, dict) and body.get("stored") != "minimal" and (
+            body.get("emails") or body.get("phones")) else None
+    else:
+        return
+    if key:
+        db.execute("UPDATE customers SET sent_at=? WHERE customer_key=? AND sent_at IS NULL",
+                   (when or now_iso(), str(key)))
+
+
+def search_hashes(text, cfg):
+    """The hashes a search text could match: as an email, a phone number or a whole name.
+    This is how a customer kept at level 2 is still found by an exact email, phone or last name."""
+    text = clean_text(text) or ""
+    found = [sha256_hex(clean_email(text)), sha256_hex(clean_phone(text, str(cfg.get("phone_country_code") or "1")))]
+    if len(text) > 1:
+        found.append(sha256_hex(name_key(text)))
+    return [h for h in found if h]
+
+
+def resync_sales(db, keys=None):
+    """Rebuild the customer block of stored sales from the customer as now kept, for the
+    given customers (or all that are trimmed). Nothing is queued."""
+    n = 0
+    for s in db.execute("SELECT sale_key, payload FROM sales").fetchall():
+        sale = json.loads(s["payload"])
+        c = sale.get("customer") if isinstance(sale, dict) else None
+        if not isinstance(c, dict) or not c.get("key") or (keys is not None and str(c["key"]) not in keys):
+            continue
+        fresh = sale_customer(db, c["key"])
+        if fresh == c or not ("last_initial" in fresh or fresh.get("minimal")):
+            continue
+        sale["customer"] = fresh
+        db.execute("UPDATE sales SET digest=?, payload=? WHERE sale_key=?",
+                   (digest_of(sale), json.dumps(sale), s["sale_key"]))
+        n += 1
+    return n
+
+
+def waiting_customers(db):
+    """Customers named in an event that has not been delivered yet. Their details stay."""
+    keys = set()
+    for r in db.execute("SELECT event, key, payload FROM outbox WHERE state IN ('pending', 'failed') "
+                        "AND event IN ('sale', 'customer')"):
+        if r["event"] == "customer":
+            keys.add(str(r["key"]))
+            continue
+        try:
+            c = json.loads(r["payload"]).get("customer") or {}
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if c.get("key"):
+            keys.add(str(c["key"]))
+    return keys
+
+
+def minimise_pass(db, cfg, now=None, limit=5000):
+    """Drop to level 2 every level 1 customer whose time is up, and cut the same details
+    out of the sales stored for them. Returns how many customers were reduced."""
+    m = minimise_cfg(cfg)
+    if not m["enabled"]:
+        return 0
+    now = now or datetime.now(timezone.utc)
+    where, args = ["(sent_at IS NOT NULL AND sent_at < ?)"], [(now - timedelta(days=m["raw_days"])).isoformat(timespec="seconds")]
+    if m["idle_days"]:
+        where.append("updated_at < ?")
+        args.append((now - timedelta(days=m["idle_days"])).isoformat(timespec="seconds"))
+    rows = db.execute(f"SELECT customer_key, data FROM customers WHERE level = 1 AND ({' OR '.join(where)}) "
+                      "LIMIT ?", args + [limit]).fetchall()
+    if not rows:
+        return 0
+    waiting, done = waiting_customers(db), set()
+    for r in rows:
+        if r["customer_key"] in waiting:
+            continue
+        db.execute("UPDATE customers SET data=?, level=2 WHERE customer_key=?",
+                   (json.dumps(trim_customer(json.loads(r["data"]), cfg, 2), default=str), r["customer_key"]))
+        done.add(r["customer_key"])
+    if done:
+        resync_sales(db, done)
+        log.info("minimise: %d customers reduced to first name, last initial, region and hashes", len(done))
+    db.commit()
+    return len(done)
 
 
 # --------------------------------------------------------------------------
@@ -632,6 +884,44 @@ def sale_item(item_key, sku, d):
     }
 
 
+def sale_customer(db, cust_key):
+    """The customer block of a sale. A customer kept at level 2 (see Minimising) goes out as
+    the key, first name, last initial and hashes, marked "minimal": the destination already
+    holds the rest. One whose last name is kept as an initial has no "last_name" at all, so
+    a destination never mistakes the initial for the name."""
+    if not cust_key:
+        return None
+    customer = {"key": cust_key}
+    row = db.execute("SELECT data, ids FROM customers WHERE customer_key=?", (cust_key,)).fetchone()
+    if row:
+        data = json.loads(row["data"])
+        c = customer_event(cust_key, data)
+        if c.get("stored") == "minimal":
+            customer.update({"first_name": c["first_name"], "last_initial": c["last_name"], "minimal": True,
+                             "ids": json.loads(row["ids"]) if row["ids"] else None})
+        elif c.get("last_name_is_initial"):
+            customer.update({"first_name": c["first_name"], "last_initial": c["last_name"],
+                             "email": c["emails"][0] if c["emails"] else None,
+                             "phone": c["phones"][0] if c["phones"] else None,
+                             "ids": json.loads(row["ids"]) if row["ids"] else None})
+        else:
+            customer.update({
+                "first_name": c["first_name"], "last_name": c["last_name"],
+                "email": c["emails"][0] if c["emails"] else None,
+                "phone": c["phones"][0] if c["phones"] else None,
+            })
+    return customer
+
+
+def sale_core(sale):
+    """A sale without the customer's details: who it is for, and whether anything is known
+    about them. When minimising, this decides whether a sale changed, so trimming a stored
+    customer never sends a sale again."""
+    c = sale.get("customer") if isinstance(sale.get("customer"), dict) else None
+    known = bool(c and (c.get("minimal") or carries_contact(c) or c.get("first_name")))
+    return digest_of(dict(sale, customer={"key": c.get("key"), "known": known} if c else None))
+
+
 def build_sale(db, cfg, sale_key):
     """Group every sold or layaway item that shares a sale key into one sale."""
     rows = db.execute("SELECT item_key, state, sku, data FROM items "
@@ -646,18 +936,7 @@ def build_sale(db, cfg, sale_key):
         total += line["price"]
         tax += line["tax"]
         items.append(line)
-    customer = None
-    cust_key = first.get("ItemSaleCustKey")
-    if cust_key:
-        customer = {"key": cust_key}
-        row = db.execute("SELECT data FROM customers WHERE customer_key=?", (cust_key,)).fetchone()
-        if row:
-            c = customer_event(cust_key, json.loads(row["data"]))
-            customer.update({
-                "first_name": c["first_name"], "last_name": c["last_name"],
-                "email": c["emails"][0] if c["emails"] else None,
-                "phone": c["phones"][0] if c["phones"] else None,
-            })
+    customer = sale_customer(db, first.get("ItemSaleCustKey"))
     return {
         "sale_key": sale_key,
         "status": "completed",
@@ -699,6 +978,9 @@ def emit_sale(db, cfg, sale_key):
     d = digest_of(sale)
     if prev and prev["digest"] == d:
         return
+    if prev and prev["payload"] and minimise_cfg(cfg)["enabled"] \
+            and sale_core(json.loads(prev["payload"])) == sale_core(sale):
+        return  # only how much of the customer is stored differs
     db.execute("INSERT OR REPLACE INTO sales (sale_key, digest, payload, updated_at) VALUES (?,?,?,?)",
                (sale_key, d, json.dumps(sale), now_iso()))
     if not too_old(sale, cfg):
@@ -758,20 +1040,32 @@ def process_items(db, cfg, records):
 
 
 def process_customers(db, cfg, records):
-    changed = 0
+    changed, minimising = 0, minimise_cfg(cfg)["enabled"]
     for rec in records:
         data = dict(unwrap(rec))
         data.pop("CustomerSSNO", None)  # never keep a social security number
         key = str(data.get("CustomerKey") or (rec.get("Key") if isinstance(rec, dict) else "") or "")
         if not key:
             continue
-        d = digest_of(data)
-        prev = db.execute("SELECT digest FROM customers WHERE customer_key=?", (key,)).fetchone()
-        if prev and prev["digest"] == d:
+        d = digest_of(data)  # of what Edge sent, so the same record sent again is still skipped
+        prev = db.execute("SELECT digest, level, ids, sent_at, data FROM customers WHERE customer_key=?",
+                          (key,)).fetchone()
+        # With minimising off, a record that was trimmed is stored again in full.
+        if prev and prev["digest"] == d and (minimising or not prev["level"]):
             continue
         changed += 1
-        db.execute("INSERT OR REPLACE INTO customers (customer_key, digest, data, updated_at) "
-                   "VALUES (?,?,?,?)", (key, d, json.dumps(data, default=str), now_iso()))
+        level, ids, sent_at = 0, None, prev["sent_at"] if prev else None
+        if minimising:
+            new_ids = customer_ids(data, cfg)
+            if sent_at:
+                # The destination holds the old details. If the email, phone or name changed,
+                # it has to hear the new ones before they are trimmed.
+                old_ids = json.loads(prev["ids"]) if prev["ids"] else customer_ids(json.loads(prev["data"]), cfg)
+                if any(old_ids.get(f) != new_ids.get(f) for f in ("em", "ph", "fn", "ln")):
+                    sent_at = None
+            level, ids, data = 1, json.dumps(new_ids), trim_customer(data, cfg, 1)
+        db.execute("INSERT OR REPLACE INTO customers (customer_key, digest, data, updated_at, level, ids, sent_at) "
+                   "VALUES (?,?,?,?,?,?,?)", (key, d, json.dumps(data, default=str), now_iso(), level, ids, sent_at))
         enqueue(db, cfg, "customer", key, customer_event(key, data), raw=data)
     return changed
 
@@ -1121,7 +1415,9 @@ def process_inbox(db, cfg, dry_run=False):
         file_hash = hashlib.sha256(raw).hexdigest()
         if db.execute("SELECT 1 FROM files WHERE hash=?", (file_hash,)).fetchone():
             log.info("%s was already processed, skipping", name)
-            if not dry_run:
+            if not dry_run and kind == "customer" and minimise_cfg(cfg)["enabled"]:
+                os.remove(path)
+            elif not dry_run:
                 try:
                     seen = json.loads(raw.decode("utf-8-sig"))
                 except (ValueError, UnicodeDecodeError, RecursionError):
@@ -1166,7 +1462,8 @@ def process_inbox(db, cfg, dry_run=False):
         db.commit()  # the file's changes and its events land together
         log.info("%s: %d records, %d changed", name, len(records), changed)
         if not dry_run:
-            if cfg["retention_days"] <= 0:
+            # When minimising, a customer file holds what the database no longer keeps.
+            if cfg["retention_days"] <= 0 or (kind == "customer" and minimise_cfg(cfg)["enabled"]):
                 os.remove(path)
             else:
                 put_away(path, done_dir, file_hash, doc)
@@ -1409,6 +1706,7 @@ def settle(db, rows, status, text):
         if 200 <= status < 300:
             db.execute("UPDATE outbox SET state='sent', sent_at=?, last_error=NULL WHERE id=?",
                        (now_iso(), r["id"]))
+            mark_sent(db, r)
             continue
         attempts = r["attempts"] + 1
         permanent = 400 <= status < 500 and status not in (408, 429)
@@ -1425,8 +1723,11 @@ def purge_sent(db, cfg):
     """Delivered events hold customer details too. They go after the retention period
     (a day at the least). The reply a destination sent back is never logged, only its status;
     `status` shows it for events that failed."""
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(cfg["retention_days"], 1))) \
-        .isoformat(timespec="seconds")
+    days = cfg["retention_days"]
+    m = minimise_cfg(cfg)
+    if m["enabled"]:  # a delivered event must not outlive the details it carried
+        days = min(days, m["raw_days"])
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(days, 1))).isoformat(timespec="seconds")
     if db.execute("DELETE FROM outbox WHERE state='sent' AND sent_at < ?", (cutoff,)).rowcount:
         db.commit()
 
@@ -1497,6 +1798,7 @@ def run_once(cfg, dry_run=False):
             return True
         ok = deliver(db, cfg)
         purge_sent(db, cfg)
+        minimise_pass(db, cfg)
         if ok and cfg.get("heartbeat_url"):
             try:
                 urllib.request.urlopen(cfg["heartbeat_url"], timeout=15).close()
@@ -1837,7 +2139,7 @@ function salesTable(rows, withCustomer) {
       h("th", {class: "num hide-sm"}, "Pieces"), h("th", {class: "num"}, "Total before tax"), h("th", {class: "hide-sm"}, "Type"))),
     h("tbody", null, rows.map(function (s) {
       var c = s.customer, gone = s.status === "cancelled";
-      var name = c ? ([c.first_name, c.last_name].filter(Boolean).join(" ") || c.key) : "";
+      var name = c ? ([c.first_name, c.last_name || c.last_initial].filter(Boolean).join(" ") || c.key) : "";
       return openable([h("td", null, day(s.date)), h("td", {class: "sku"}, s.sale_key),
         withCustomer ? h("td", null, c ? h("a", {href: "#/customer/" + encodeURIComponent(c.key)}, name) : h("span", {class: "sub"}, "No customer on the sale")) : null,
         h("td", {class: "num hide-sm"}, s.items.length), h("td", {class: "num" + (gone ? " cancelled" : "")}, money(s.total)),
@@ -2153,7 +2455,7 @@ function item(key) {
             ["Sale number", h("a", {href: "#/sales?q=" + encodeURIComponent(s.sale_key)}, s.sale_key)], ["Date", s.date ? day(s.date) : null],
             ["Sold for", line ? money(line.price) : null], ["Tax", line && line.tax != null ? money(line.tax) : null],
             ["Discount from retail", line && line.discount ? money(line.discount) : null],
-            ["Customer", c ? h("a", {href: "#/customer/" + encodeURIComponent(c.key)}, [c.first_name, c.last_name].filter(Boolean).join(" ") || c.key) : null],
+            ["Customer", c ? h("a", {href: "#/customer/" + encodeURIComponent(c.key)}, [c.first_name, c.last_name || c.last_initial].filter(Boolean).join(" ") || c.key) : null],
             ["Pieces in the sale", s.items.length]]) : h("div", {class: "card empty"}, "Edge marks this piece sold but sent no sale number.")) : null),
         h("div", null, h("h2", {style: "margin-top:0"}, "Everything else Edge holds"), rows(d.extra.map(function (x) { return [x[0], shown(x[1])]; })))),
       d.transactions && d.transactions.length ? h("div", null, h("h2", null, "In Edge's transactions"), h("div", {class: "card"}, h("table", null,
@@ -2515,6 +2817,9 @@ def ui_query(db, cfg, path, q):
         clause, args = "", []
         if searching:
             clause, args = " WHERE c.customer_key LIKE ? OR c.data LIKE ?", [like, like]
+            for h in search_hashes(q.get("q", ""), cfg):
+                clause += " OR c.ids LIKE ?"
+                args.append(f'%"{h}"%')
         # Page the customers first, then add up what only those customers spent.
         page_rows = (
             "SELECT c.customer_key, json_extract(c.data, '$.CustomerFirstName') AS first_name, "
@@ -3206,12 +3511,15 @@ def duplicates(db, cfg):
             serials = {r[0] for r in db.execute(
                 "SELECT upper(trim(serial_number)) AS s FROM pieces WHERE state IN ('available', 'layaway') "
                 "AND s <> '' GROUP BY s HAVING COUNT(*) > 1")}
-            seen, emails = {}, set()
-            for r in db.execute("SELECT customer_key, data FROM customers"):
-                for e in json.loads(r["data"]).get("Emails") or []:
-                    good = clean_email(unwrap(e).get("EmailEmail"))
-                    if good and seen.setdefault(good, r["customer_key"]) != r["customer_key"]:
-                        emails.add(good)
+            seen, emails = {}, set()  # by hash, so a customer kept only as hashes still counts
+            for r in db.execute("SELECT customer_key, data, ids FROM customers"):
+                found = {sha256_hex(clean_email(unwrap(e).get("EmailEmail")))
+                         for e in json.loads(r["data"]).get("Emails") or []}
+                if r["ids"]:
+                    found.update(json.loads(r["ids"]).get("em") or [])
+                for h in found:
+                    if h and seen.setdefault(h, r["customer_key"]) != r["customer_key"]:
+                        emails.add(h)
             _dupes.update(stamp=stamp, value={"serials": serials, "emails": emails})
         return _dupes["value"]
 
@@ -3266,10 +3574,10 @@ def silver_customer(c, cfg, dup):
             a["zip"] = f"{m.group(1)} {m.group(2)}".upper()
     if not (c["first_name"] or c["last_name"] or c["company"]):
         issues.append(issue("no_name", "no name or company on the record"))
-    if not emails and not phones:
+    if not emails and not phones and c.get("stored") != "minimal":  # minimal: kept as hashes only
         issues.append(issue("no_contact", "no usable email address or phone number"))
     for e in emails:
-        if e in dup["emails"]:
+        if sha256_hex(e) in dup["emails"]:
             issues.append(issue("duplicate_email", f"{e} is on more than one customer"))
     c["issues"] = issues
     return c
@@ -3784,10 +4092,11 @@ def layer_query(db, cfg, scopes, parts, query, max_limit, layer):
             where.append("(" + " OR ".join(f"{f} LIKE ? ESCAPE '\\'" for f in fields) + ")")
             args += [like(q["q"])] * len(fields)
         if q.get("email"):
-            where.append("EXISTS (SELECT 1 FROM json_each(customers.data, '$.Emails') e WHERE lower("
+            where.append("(EXISTS (SELECT 1 FROM json_each(customers.data, '$.Emails') e WHERE lower("
                          "COALESCE(json_extract(e.value, '$.PairValue.EmailEmail'), "
-                         "json_extract(e.value, '$.EmailEmail'))) = ?)")
+                         "json_extract(e.value, '$.EmailEmail'))) = ?) OR ids LIKE ?)")
             args.append(q["email"].strip().lower())
+            args.append('%"' + (sha256_hex(clean_email(q["email"])) or "-") + '"%')
         if p_time(q, "updated_since"):
             where.append("updated_at >= ?"); args.append(p_time(q, "updated_since"))
         if q.get("cursor"):
@@ -4036,8 +4345,10 @@ def cmd_encrypt(cfg):
         plain.close()
     check = connect_db(cfg, tmp)
     want = mod.connect(path)
-    for table in ("items", "customers", "sales", "outbox", "api_keys", "files", "changes"):
-        sql = f"SELECT COUNT(*) FROM {table}"
+    tables = [r[0] for r in want.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                                         "AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+    for table in tables:
+        sql = f'SELECT COUNT(*) FROM "{table}"'
         if check.execute(sql).fetchone()[0] != want.execute(sql).fetchone()[0]:
             os.remove(tmp)
             sys.exit(f"The encrypted copy did not match on {table}. Nothing was changed.")
@@ -4049,6 +4360,66 @@ def cmd_encrypt(cfg):
             os.remove(extra)
     print(f"{path} is now encrypted. Keep the key somewhere safe: without it the data cannot be read.\n"
           "Restart the services. Old unencrypted backups and copies still hold the data: delete them.")
+
+
+def cmd_minimise(cfg, apply=False):
+    """Bring a database from before minimising in line with the setting, once. Without --yes
+    it only counts. With it: every full customer record is trimmed to level 1, the ones a
+    destination already holds drop to level 2 when their raw_days are up, stored sales and
+    delivered events follow, customer files kept from Edge are deleted, and the database
+    file is rebuilt so nothing trimmed is left in it. Prints counts only."""
+    m = minimise_cfg(cfg)
+    if not m["enabled"]:
+        sys.exit('Set "minimise": {"enabled": true} in the config first. Nothing was changed.')
+    lock = single_instance(cfg) if apply else None  # the watcher must not be writing meanwhile
+    db = open_db(cfg)
+    one = lambda sql, args=(): db.execute(sql, args).fetchone()[0]
+    archive = cfg.get("archive_dir") or cfg["inbox"]
+    kept = sorted({f for d in (archive, cfg["inbox"])
+                   for f in glob.glob(os.path.join(d, "completed", "*CustomerList.json"))})
+    full = one("SELECT COUNT(*) FROM customers WHERE COALESCE(level, 0) = 0")
+    print("Customers: %d in full, %d trimmed, %d minimal." % (
+        full, one("SELECT COUNT(*) FROM customers WHERE level = 1"),
+        one("SELECT COUNT(*) FROM customers WHERE level = 2")))
+    if not apply:
+        held = one("SELECT COUNT(*) FROM customers WHERE COALESCE(level, 0) < 2 AND sent_at IS NOT NULL")
+        print(f"Would trim {full} customers (street, city, dates and notes gone).\n"
+              f"A destination already holds {held} customers: those drop to first name, last initial, "
+              f"region and hashes {m['raw_days']} days after it acknowledged them.\n"
+              f"Would delete {len(kept)} customer files kept from Edge, then rebuild the database file.\n"
+              "Nothing was changed. Run again with --yes to do it. Take a backup first: this cannot be undone.")
+        return
+    last, trimmed = "", 0
+    while True:
+        rows = db.execute("SELECT customer_key, data FROM customers WHERE COALESCE(level, 0) = 0 AND customer_key > ? "
+                          "ORDER BY customer_key LIMIT 1000", (last,)).fetchall()
+        if not rows:
+            break
+        for r in rows:
+            data = json.loads(r["data"])
+            db.execute("UPDATE customers SET data=?, level=1, ids=? WHERE customer_key=?",
+                       (json.dumps(trim_customer(data, cfg, 1), default=str),
+                        json.dumps(customer_ids(data, cfg)), r["customer_key"]))
+        last, trimmed = rows[-1]["customer_key"], trimmed + len(rows)
+        db.commit()
+    reduced = 0
+    while True:
+        step = minimise_pass(db, cfg)
+        reduced += step
+        if not step:
+            break
+    sales = resync_sales(db)
+    db.commit()
+    purge_sent(db, cfg)
+    db.commit()
+    for f in kept:
+        if os.path.isfile(f) and not os.path.islink(f):
+            os.remove(f)
+    db.execute("VACUUM")  # rebuild the file: nothing trimmed stays in unused pages
+    db.close()
+    print(f"Done: {trimmed} customers trimmed, {reduced} of them reduced to first name, last initial, region "
+          f"and hashes, {sales} stored sales brought in line, {len(kept)} customer files deleted.\n"
+          "The database file was rebuilt. Old backups and snapshots still hold the full records: delete them.")
 
 
 def cmd_show(cfg, query):
@@ -4085,7 +4456,7 @@ def cmd_show(cfg, query):
 def main():
     p = argparse.ArgumentParser(description="Pass Edge Data Transfer files on to your own systems.")
     p.add_argument("command", choices=["init", "run", "watch", "status", "retry", "fields", "show", "serve",
-                                      "api", "apikey", "encrypt"])
+                                      "api", "apikey", "encrypt", "minimise"])
     p.add_argument("query", nargs="?", help="for show: a SKU, item key or serial number. "
                                             "for apikey: create, list or revoke")
     p.add_argument("arg", nargs="?", help="for apikey revoke: the key id")
@@ -4097,6 +4468,7 @@ def main():
     p.add_argument("--config", default=os.environ.get("EDT_BRIDGE_CONFIG") or os.path.join(HERE, "config.json"),
                    help="your config file. Default: $EDT_BRIDGE_CONFIG, or config.json next to this file")
     p.add_argument("--dry-run", action="store_true", help="show what would be sent, change nothing")
+    p.add_argument("--yes", action="store_true", help="for minimise: do it (without this it only counts)")
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -4123,6 +4495,8 @@ def main():
         sys.exit(str(e))
     if args.command == "encrypt":
         cmd_encrypt(cfg)
+    elif args.command == "minimise":
+        cmd_minimise(cfg, args.yes)
     elif args.command == "status":
         cmd_status(cfg)
     elif args.command == "serve":
