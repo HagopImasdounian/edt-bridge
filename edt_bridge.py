@@ -4497,6 +4497,47 @@ def cmd_encrypt(cfg):
           "Restart the services. Old unencrypted backups and copies still hold the data: delete them.")
 
 
+def cmd_resend_sales(cfg, since, apply=False):
+    """Once, after switching sales_from_transactions on: build every sale whose transaction
+    lines start on or after `since` (YYYY-MM-DD) and queue the ones that are new or changed.
+    New transaction files do this by themselves; this catches up the ones already stored.
+    sales_lookback_days is stretched back to `since` for this run only. Without --yes it
+    only counts. special_orders_placed_since still applies."""
+    if not cfg.get("sales_from_transactions"):
+        sys.exit('Set "sales_from_transactions": true in the config first. Nothing was changed.')
+    try:
+        start = datetime.strptime(str(since or ""), "%Y-%m-%d")
+    except ValueError:
+        sys.exit("resend-sales needs --since YYYY-MM-DD. Nothing was changed.")
+    run_cfg = dict(cfg, sales_lookback_days=(datetime.now() - start).days + 2)
+    lock = single_instance(cfg) if apply else None  # the watcher must not be writing meanwhile
+    db = open_db(cfg)
+    keys = [r[0] for r in db.execute(
+        f"SELECT DISTINCT t.sale_key FROM transactions t JOIN transaction_lines l ON l.sale_key = t.sale_key "
+        f"WHERE t.day >= ? AND l.kind IN {SQL_PIECE} ORDER BY t.sale_key", (start.strftime("%Y-%m-%d"),))]
+    counts = {"new": 0, "changed": 0, "cancelled": 0, "same": 0, "not sent": 0}
+    for key in keys:
+        prev = db.execute("SELECT digest, payload FROM sales WHERE sale_key=?", (key,)).fetchone()
+        sale = build_sale(db, run_cfg, key)
+        if sale is None:
+            sent = prev and prev["payload"] and json.loads(prev["payload"]).get("status") != "cancelled"
+            counts["cancelled" if sent else "not sent"] += 1
+        elif prev and prev["digest"] == digest_of(sale):
+            counts["same"] += 1
+        else:
+            counts["changed" if prev else "new"] += 1
+        if apply:
+            emit_sale(db, run_cfg, key)
+    if apply:
+        db.commit()
+    print("Sales with transaction lines since %s: %d. New %d, changed %d, cancelled %d, unchanged %d, "
+          "left out %d." % (start.strftime("%Y-%m-%d"), len(keys), counts["new"], counts["changed"],
+                            counts["cancelled"], counts["same"], counts["not sent"]))
+    print("Queued for the destinations." if apply else "Nothing was changed. Run again with --yes to queue them.")
+    db.close()
+    del lock
+
+
 def cmd_minimise(cfg, apply=False):
     """Bring a database from before minimising in line with the setting, once. Without --yes
     it only counts. With it: every full customer record is trimmed to level 1, the ones a
@@ -4591,7 +4632,7 @@ def cmd_show(cfg, query):
 def main():
     p = argparse.ArgumentParser(description="Pass Edge Data Transfer files on to your own systems.")
     p.add_argument("command", choices=["init", "run", "watch", "status", "retry", "fields", "show", "serve",
-                                      "api", "apikey", "encrypt", "minimise"])
+                                      "api", "apikey", "encrypt", "minimise", "resend-sales"])
     p.add_argument("query", nargs="?", help="for show: a SKU, item key or serial number. "
                                             "for apikey: create, list or revoke")
     p.add_argument("arg", nargs="?", help="for apikey revoke: the key id")
@@ -4603,7 +4644,9 @@ def main():
     p.add_argument("--config", default=os.environ.get("EDT_BRIDGE_CONFIG") or os.path.join(HERE, "config.json"),
                    help="your config file. Default: $EDT_BRIDGE_CONFIG, or config.json next to this file")
     p.add_argument("--dry-run", action="store_true", help="show what would be sent, change nothing")
-    p.add_argument("--yes", action="store_true", help="for minimise: do it (without this it only counts)")
+    p.add_argument("--yes", action="store_true",
+                   help="for minimise and resend-sales: do it (without this it only counts)")
+    p.add_argument("--since", help="for resend-sales: the first day, YYYY-MM-DD")
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -4632,6 +4675,8 @@ def main():
         cmd_encrypt(cfg)
     elif args.command == "minimise":
         cmd_minimise(cfg, args.yes)
+    elif args.command == "resend-sales":
+        cmd_resend_sales(cfg, args.since, args.yes)
     elif args.command == "status":
         cmd_status(cfg)
     elif args.command == "serve":

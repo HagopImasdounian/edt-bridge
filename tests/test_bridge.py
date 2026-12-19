@@ -2465,6 +2465,40 @@ class TestSalesFromTransactions(unittest.TestCase):
             Env(self._tmp.name, special_orders_placed_since="Dec 4")
         self.assertEqual(eb.EXAMPLE_CONFIG["special_orders_placed_since"], "")
 
+    def test_resend_sales_catches_up_stored_transactions_from_a_day(self):
+        from datetime import date, timedelta
+        day = lambda n: (date.today() - timedelta(days=n)).isoformat()
+        env = self.env(on=False, sales_lookback_days=2)
+        env.ingest(items=base_items() + [
+            item("001-SO-OLD", status="-", ItemInventoryType="O", ItemDateEntered=day(30) + "T10:00:00")])
+        self.send(env, [tx("001-S9200", "Item Sold", 75, item="001-Z1", date=day(20) + "T10:00:00"),   # before since
+                        tx("001-S9201", "Item Sold", 80, item="001-Z2", date=day(10) + "T10:00:00"),   # missed
+                        tx("001-S9202", "Special Order Pickup", 900, item="001-SO-OLD",
+                           date=day(10) + "T11:00:00"),                                                # placed too early
+                        tx("001-S9203", "Shipping Charge", 25, date=day(10) + "T12:00:00")])           # not a sale
+        self.assertEqual(self.queued(env, "001-S9201"), [])          # stored while the setting was off
+        env.cfg.update(sales_from_transactions=True, special_orders_placed_since=day(15))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            eb.cmd_resend_sales(env.cfg, day(15))
+        self.assertIn("New 1, changed 0, cancelled 0, unchanged 0, left out 1.", out.getvalue())
+        self.assertEqual(self.queued(env, "001-S9201"), [])          # counting changes nothing
+        with contextlib.redirect_stdout(io.StringIO()):
+            eb.cmd_resend_sales(env.cfg, day(15), apply=True)
+            eb.cmd_resend_sales(env.cfg, day(15), apply=True)       # a second run sends nothing again
+        self.assertEqual([p["total"] for p in self.queued(env, "001-S9201")], [80])  # older than lookback 2, still sent
+        for key in ("001-S9200", "001-S9202", "001-S9203"):
+            self.assertEqual(self.queued(env, key), [], key)
+        self.assertEqual(env.cfg["sales_lookback_days"], 2)          # the stretch is for that run only
+
+    def test_resend_sales_needs_the_setting_and_a_day(self):
+        env = self.env(on=False)
+        with self.assertRaises(SystemExit):
+            eb.cmd_resend_sales(env.cfg, "2026-12-04")
+        env.cfg["sales_from_transactions"] = True
+        with self.assertRaises(SystemExit):
+            eb.cmd_resend_sales(env.cfg, "Dec 4")
+
     def test_a_layaway_pickup_not_tied_to_a_known_layaway_is_not_a_new_sale(self):
         env = self.env()
         self.send(env, [tx("001-S9010", "Layaway Pickup", 300, item="001-UNKNOWN", cust="001-1002")])

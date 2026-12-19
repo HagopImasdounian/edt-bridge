@@ -7,6 +7,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 ### Added
 - `sales_from_transactions` (off by default): `sale` events come from Edge's transaction lines when they have the sale. This adds sales the item files missed and corrects totals, under the same `sale_key`.
 - `special_orders_placed_since` (empty by default): with `sales_from_transactions` on, special order pickups for orders placed before that day are not sent.
+- `resend-sales --since YYYY-MM-DD [--yes]`: once, after switching `sales_from_transactions` on, sends the sales already stored that are new or changed.
 
 - Keeping less customer data. New `minimise` setting, off by default. When on, a customer is stored without street, city, dates or notes, Edge's customer files are deleted as soon as they are read, and once a destination has acknowledged a customer the email, phone and last name are kept only as SHA-256 hashes next to the first name, last initial, province or state, country and postal code. A later sale for that customer goes out with the customer key and the hashes, marked `minimal`. `edt_bridge.py minimise` applies the setting once to customers already stored; without `--yes` it only counts. See [configuration](docs/configuration.md#keeping-less-customer-data).
 - The bridge records when a destination first acknowledged a customer's details (`customers.sent_at`). This happens with `minimise` off too, and changes nothing else.
